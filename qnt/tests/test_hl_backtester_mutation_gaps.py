@@ -687,19 +687,7 @@ SUBMISSION_CASES = {
 }
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        pytest.param(
-            case,
-            marks=pytest.mark.xfail(strict=True, reason="TypeError: None + timedelta when the saved model has no creation date"),
-        )
-        if name == "saved_creation_date_missing"
-        else case
-        for name, case in SUBMISSION_CASES.items()
-    ],
-    ids=list(SUBMISSION_CASES),
-)
+@pytest.mark.parametrize("case", SUBMISSION_CASES.values(), ids=list(SUBMISSION_CASES))
 def test_backtest_ml_submission_state_machine(
     market: Market,
     sandbox: Path,

@@ -155,7 +155,7 @@ def backtest_ml(
             created = state[0]
             model = state[1]
             state = state[2]
-    need_retrain = model is None or retrain_interval_cur == 1 \
+    need_retrain = model is None or created is None or retrain_interval_cur == 1 \
                    or data_ts[-1] >= created + np.timedelta64(retrain_interval_cur, 'D')
     if need_retrain:
         train_data_slice = copy_window(data, data_ts[-1], train_period)
