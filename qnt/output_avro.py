@@ -26,6 +26,7 @@ import avro.io as aio
 import avro.datafile as adf
 import avro.schema as avs
 
+import json
 from io import BytesIO
 import numpy as np
 import xarray as xr
@@ -104,7 +105,7 @@ def avro_file_to_output(avf_bytes):
 def merge_output_records_to_file(records):
     bio = BytesIO()
 
-    schema = avs.Parse(json.dumps(output_schema))
+    schema = avs.parse(json.dumps(output_schema))
 
     writer = aio.DatumWriter()
     writer.write = lambda datum, encoder: encoder.write(datum)
@@ -142,7 +143,7 @@ if __name__ == '__main__':
     av_record = convert_output_to_avro_record(output)
     import json
 
-    schema = avs.Parse(json.dumps(output_schema))
+    schema = avs.parse(json.dumps(output_schema))
     reader = aio.DatumReader(schema, schema)
     parsed = reader.read(aio.BinaryDecoder(BytesIO(av_record)))
 
