@@ -295,7 +295,6 @@ def test_stock_loader_without_server_data_returns_empty_frame(server: FakeServer
     assert result.sizes["time"] == 0
 
 
-@pytest.mark.xfail(strict=True, reason="TypeError: object of type 'NoneType' has no len() on an empty futures response")
 def test_futures_and_crypto_loaders_slice_sort_and_broadcast(server: FakeServer) -> None:
     fut_fields = ["open", "low", "high", "close", "vol", "oi", "roll"]
     server.serve_bytes("futures/data", netcdf_payload(cube(fut_fields, ["ES", "NQ"], DAYS, seed=2)))

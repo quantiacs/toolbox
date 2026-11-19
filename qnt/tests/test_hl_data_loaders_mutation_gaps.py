@@ -434,7 +434,7 @@ EMPTY_CASES = {
     "futures": EmptyCase(
         "futures/data",
         lambda: qnfutures.load_data(min_date=WINDOW_START, max_date=MAX_DAY),
-        {"field": 6, "time": 0, "asset": 1},
+        {"field": 7, "time": 0, "asset": 0},
     ),
     "crypto": EmptyCase(
         "crypto",
@@ -453,19 +453,7 @@ def keep_axes(self: xr.DataArray, *_dims: Hashable) -> xr.DataArray:
     return self
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        pytest.param(
-            case,
-            marks=pytest.mark.xfail(strict=True, reason="TypeError: object of type 'NoneType' has no len() on an empty futures response"),
-        )
-        if name == "futures"
-        else case
-        for name, case in EMPTY_CASES.items()
-    ],
-    ids=list(EMPTY_CASES),
-)
+@pytest.mark.parametrize("case", EMPTY_CASES.values(), ids=list(EMPTY_CASES))
 def test_empty_response_gives_an_empty_array_without_its_first_row_and_column(
     server: FakeServer, monkeypatch: pytest.MonkeyPatch, case: EmptyCase
 ) -> None:
@@ -489,13 +477,26 @@ def test_single_byte_response_is_parsed_not_treated_as_empty(
         case.call()
 
 
-@pytest.mark.xfail(strict=True, reason="TypeError: object of type 'NoneType' has no len() on an empty futures response")
-def test_futures_empty_response_drops_only_the_first_field(server: FakeServer) -> None:
+def test_futures_empty_response_keeps_every_field(server: FakeServer) -> None:
     server.serve_bytes("futures/data", b"")
     result = qnfutures.load_data(min_date=WINDOW_START, max_date=MAX_DAY)
     assert result is not None
-    assert list(result.coords["field"].values) == ["low", "high", "close", "vol", "oi", "roll"]
-    assert list(result.coords["asset"].values) == ["ignore"]
+    assert list(result.coords["field"].values) == [
+        "open",
+        "low",
+        "high",
+        "close",
+        "vol",
+        "oi",
+        "roll",
+    ]
+    assert list(result.coords["asset"].values) == []
+    assert result.sel(field="open").shape == (0, 0)
+
+    listed = qnfutures.load_data(assets=["NQ", "ES"], min_date=WINDOW_START, max_date=MAX_DAY)
+    assert listed is not None
+    assert list(listed.coords["asset"].values) == ["ES", "NQ"]
+    assert listed.sel(field="open").shape == (0, 2)
 
 
 def test_hourly_loaders_empty_response_with_default_dims_characterization(
