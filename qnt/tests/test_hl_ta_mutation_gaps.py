@@ -580,7 +580,6 @@ def test_reducing_adapters_take_labels_from_the_first_argument() -> None:
     assert_allclose(array_result.values, (xv + yv).sum(axis=1))
 
 
-@pytest.mark.xfail(strict=True, reason="TypeError: nd_to_1d_np_adapter() is called without np_function")
 def test_reducing_adapter_dispatches_on_the_type_of_the_first_argument() -> None:
     rng = np.random.default_rng(26)
     first = rng.normal(0.0, 1.0, (3, 8))

@@ -207,7 +207,6 @@ def test_dms_on_dataframes_and_unsupported_inputs(panel: Panel) -> None:
         qnta.dms(panel.high, panel.low, panel.close)
 
 
-@pytest.mark.xfail(strict=True, reason="TypeError: nd_to_1d_np_adapter() is called without np_function")
 def test_pivot_points_and_advance_decline() -> None:
     series = np.array([1, 2, 5, 2, 1, 2, 3, 1, 0, 4, 5, 6, 3], dtype=np.float64)
     # the first outputs read an uninitialized window (np.empty), so only a full window is checked
