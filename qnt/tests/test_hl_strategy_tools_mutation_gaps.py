@@ -530,7 +530,6 @@ def test_stepper_defaults_without_optional_strategy_members(
     assert ignored.shape == (6, 3)
 
 
-@pytest.mark.xfail(strict=True, reason="TypeError: stepper subscripts the method data.sel[...]")
 def test_simple_strategy_weights_only_assets_with_first_open(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -636,7 +635,6 @@ def test_stepper_warns_about_non_liquid_trades(monkeypatch: pytest.MonkeyPatch, 
     assert warned is (rows > 0)
 
 
-@pytest.mark.xfail(strict=True, reason="TypeError: stepper subscripts the method data.sel[...]")
 def test_stepper_with_real_liquidity_check_warns_only_for_illiquid_positions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -37,7 +37,7 @@ class SimpleStrategy:
         :param portfolio: xarray with last portfolio ASSET -> fraction
         :return: xarray with next portfolio ticker -> fraction
         """
-        assets = data.sel[f.OPEN][0].dropna(ds.ASSET).coords[ds.ASSET]
+        assets = data.sel({ds.FIELD: f.OPEN})[0].dropna(ds.ASSET).coords[ds.ASSET]
         pct = 1./len(assets)
         return xr.DataArray(
             np.full([len(assets)], pct, dtype = np.float64),

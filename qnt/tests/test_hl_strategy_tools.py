@@ -220,7 +220,6 @@ def test_open_price_tracking_and_max_holding_period() -> None:
     assert_allclose(flip_state["holding_time"].values, [1.0, 0.0])
 
 
-@pytest.mark.xfail(strict=True, reason="TypeError: stepper subscripts the method data.sel[...]")
 def test_stepper_runs_strategy_day_by_day_and_normalizes() -> None:
     data = make_data(n_assets=4, n_days=12, name="stocks", seed=3).transpose(
         "field", "time", "asset"
