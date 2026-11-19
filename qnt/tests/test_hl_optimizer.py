@@ -374,7 +374,6 @@ def test_optimize_best_is_the_first_of_equal_weights() -> None:
 
 
 @pytest.mark.usefixtures("fakes", "logs")
-@pytest.mark.xfail(strict=True, reason="TypeError: optimize compares None weights of failed iterations in max()")
 def test_optimize_failed_iteration_is_never_the_best() -> None:
     result = qno.optimize(ScoreTarget(sign=-1.0, fail_x=1), grid_generator(), sharpe_weight, 1)
 
@@ -384,6 +383,27 @@ def test_optimize_failed_iteration_is_never_the_best() -> None:
     assert result["best_iteration"] is result["iterations"][2]
     assert result["best_iteration"]["args"] == {"x": 2, "y": 0}
     assert result["best_iteration"]["weight"] == -20.0
+
+
+@pytest.mark.usefixtures("fakes", "logs")
+def test_optimize_failed_iteration_loses_to_minus_infinity_weight() -> None:
+    target = ScoreTarget(sign=float("nan"), fail_x=1)
+    result = qno.optimize(target, grid_generator(), qno.standard_stats_to_weight, 1)
+
+    weights = [i["weight"] for i in result["iterations"]]
+    assert weights == [None, None] + [float("-inf")] * 4
+    assert result["best_iteration"] is result["iterations"][2]
+    assert result["best_iteration"]["exception"] is None
+
+
+@pytest.mark.usefixtures("fakes", "logs")
+def test_optimize_all_iterations_failed_has_no_best_iteration() -> None:
+    generator = qno.full_range_args_generator(x=[1], y=[0, 1])
+    result = qno.optimize(ScoreTarget(fail_x=1), generator, sharpe_weight, 1)
+
+    assert [i["weight"] for i in result["iterations"]] == [None, None]
+    assert all(isinstance(i["exception"], ValueError) for i in result["iterations"])
+    assert result["best_iteration"] is None
 
 
 @pytest.mark.parametrize("workers", [1, 3])
@@ -431,6 +451,15 @@ def test_optimize_progress_bar_with_three_workers(fakes: Registry) -> None:
 
 
 @pytest.mark.usefixtures("fakes")
+def test_optimize_single_argument_set_is_the_best() -> None:
+    generator = qno.full_range_args_generator(x=[5], y=[0])
+    result = qno.optimize(ScoreTarget(), generator, sharpe_weight, 1)
+    assert [i["args"] for i in result["iterations"]] == [{"x": 5, "y": 0}]
+    assert result["best_iteration"] is result["iterations"][0]
+    assert result["best_iteration"]["weight"] == 50.0
+
+
+@pytest.mark.usefixtures("fakes")
 def test_optimize_generator_without_len_characterization() -> None:
     """A generator without len -> TypeError about '<' and NoneType after all arguments are queued."""
     generator = iter([{"x": 1, "y": 0}, {"x": 2, "y": 0}])
@@ -441,11 +470,11 @@ def test_optimize_generator_without_len_characterization() -> None:
 
 
 @pytest.mark.usefixtures("fakes")
-def test_optimize_empty_generator_characterization() -> None:
-    """No arguments at all -> TypeError from max() of an empty sequence of iterations."""
+def test_optimize_empty_generator_has_no_best_iteration() -> None:
     generator = qno.full_range_args_generator(x=[], y=[0])
-    with pytest.raises(TypeError):
-        qno.optimize(ScoreTarget(), generator, sharpe_weight, 1)
+    result = qno.optimize(ScoreTarget(), generator, sharpe_weight, 1)
+
+    assert result == {"iterations": [], "best_iteration": None}
 
 
 # ---------------------------------------------------------------------------------------------

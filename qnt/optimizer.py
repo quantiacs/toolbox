@@ -85,7 +85,7 @@ def optimize(target_function, argument_generator, result_to_weight, workers=1):
         w.terminate()
         w.join()
 
-    return dict(iterations=iterations, best_iteration=max(*iterations, key=lambda i: i.get('weight', float('-inf'))))
+    return dict(iterations=iterations, best_iteration=max((i for i in iterations if i['weight'] is not None), key=lambda i: i['weight'], default=None))
 
 
 def random_range_args_generator(iterations, **ranges):
