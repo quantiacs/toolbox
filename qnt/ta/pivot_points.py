@@ -11,7 +11,7 @@ Pivot Points - indicator of tops and bottoms
 
 @nb.jit(nb.float64[:](nb.float64[:], nb.int64), nopython=True)
 def bottom_pivot_points_np_1d(series: np.ndarray, periods: int) -> np.ndarray:
-    tail = np.empty((periods * 2 + 1,), dtype=np.double)
+    tail = np.full((periods * 2 + 1,), np.nan, dtype=np.double)
     not_nan_cnt = 0
     result = np.full(series.shape, np.nan, dtype=np.double)
     for i in range(series.shape[0]):
@@ -20,7 +20,7 @@ def bottom_pivot_points_np_1d(series: np.ndarray, periods: int) -> np.ndarray:
             bottom_idx = (not_nan_cnt - periods) % tail.shape[0]
             tail[idx] = series[i]
             not_nan_cnt += 1
-            if not_nan_cnt >= periods:
+            if not_nan_cnt >= tail.shape[0]:
                 is_bottom = True
                 bottom_val = tail[bottom_idx]
                 for j in range(tail.shape[0]):
@@ -35,9 +35,9 @@ def bottom_pivot_points(series: nda.NdType, periods: int = 5) -> nda.NdType:
     return nda.nd_universal_adapter(bottom_pivot_points_np_1d, (series,), (periods,))
 
 
-@nb.jit(nb.float64[:](nb.float64[:], nb.int8), nopython=True)
+@nb.jit(nb.float64[:](nb.float64[:], nb.int64), nopython=True)
 def top_pivot_points_np_1d(series: np.ndarray, periods: int) -> np.ndarray:
-    tail = np.empty((periods * 2 + 1,), dtype=np.double)
+    tail = np.full((periods * 2 + 1,), np.nan, dtype=np.double)
     not_nan_cnt = 0
     result = np.full(series.shape, np.nan, dtype=np.float64)
     for i in range(series.shape[0]):
@@ -46,7 +46,7 @@ def top_pivot_points_np_1d(series: np.ndarray, periods: int) -> np.ndarray:
             top_idx = (not_nan_cnt - periods) % tail.shape[0]
             tail[idx] = series[i]
             not_nan_cnt += 1
-            if not_nan_cnt >= periods:
+            if not_nan_cnt >= tail.shape[0]:
                 is_top = True
                 top_val = tail[top_idx]
                 for j in range(tail.shape[0]):

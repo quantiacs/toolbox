@@ -196,7 +196,6 @@ def test_stochastic_defaults_are_5_and_3_and_3(panel: Panel) -> None:
         assert_array_equal(default, explicit)
 
 
-@pytest.mark.xfail(strict=True, reason="pivot points have NaN in other positions")
 def test_pivot_points_default_to_five_bars_each_side() -> None:
     rng = np.random.default_rng(8)
     series = rng.integers(0, 6, 120).astype(np.float64)
@@ -360,7 +359,6 @@ def test_dms_series_and_dataarray_agree_with_dataframe(
 # --- boundary and tie cases ---------------------------------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="pivot points have NaN in other positions")
 def test_pivot_points_require_a_strict_extreme() -> None:
     plateau = np.array([0, 2, 5, 5, 1, 0, 0], dtype=np.float64)
     assert_array_equal(qnta.top_pivot_points(plateau, 2)[4:], [0, 0, 0])

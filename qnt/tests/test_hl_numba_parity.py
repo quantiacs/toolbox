@@ -80,16 +80,7 @@ def test_pivot_points_match_python_once_window_is_full(periods: int) -> None:
         assert_allclose(jit[start:], python[start:], equal_nan=True)
 
 
-@pytest.mark.parametrize(
-    "func",
-    [
-        bottom_pivot_points_np_1d,
-        pytest.param(
-            top_pivot_points_np_1d,
-            marks=pytest.mark.xfail(strict=True, reason="ValueError: negative dimensions not allowed for a period of 130"),
-        ),
-    ],
-)
+@pytest.mark.parametrize("func", [bottom_pivot_points_np_1d, top_pivot_points_np_1d])
 def test_pivot_points_period_above_int8_range(func: object) -> None:
     series = 50.0 + np.cumsum(np.random.default_rng(12).normal(0.0, 1.0, 400))
     python = as_jit(func).py_func(series, 130)
@@ -98,7 +89,6 @@ def test_pivot_points_period_above_int8_range(func: object) -> None:
 
 @pytest.mark.parametrize("periods", [1, 3, 5, 20])
 @pytest.mark.parametrize("func", [bottom_pivot_points_np_1d, top_pivot_points_np_1d])
-@pytest.mark.xfail(strict=True, reason="pivot points are not NaN exactly for the first 2*periods values")
 def test_pivot_points_are_nan_until_window_is_full(func: object, periods: int) -> None:
     series = noisy(13, with_gaps=False)
     result = as_jit(func)(series, periods)
@@ -107,7 +97,6 @@ def test_pivot_points_are_nan_until_window_is_full(func: object, periods: int) -
 
 
 @pytest.mark.parametrize("func", [bottom_pivot_points_np_1d, top_pivot_points_np_1d])
-@pytest.mark.xfail(strict=False, reason="pivot points compare against the uninitialised np.empty window before it is full: the result is nondeterministic")
 def test_pivot_points_do_not_look_ahead(func: object) -> None:
     rng = np.random.default_rng(14)
     series = 50.0 + np.cumsum(rng.normal(0.0, 1.0, 300))
