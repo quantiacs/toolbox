@@ -22,7 +22,7 @@ html_fn = "../strategy.html"
 result_dir = "precheck_results"
 
 
-def run_init():
+def run_init() -> None:
     if os.path.exists("init.ipynb"):
         log_info("Run init.ipynb..")
         cmd = " jupyter nbconvert --to html --ExecutePreprocessor.timeout=1800 --execute init.ipynb --stdout " + \
@@ -199,7 +199,7 @@ def assemble_output(add_mode='all'):
     return output
 
 
-def load_output(fn, date):
+def load_output(fn: str | os.PathLike[str], date: datetime.date) -> xr.DataArray:
     output = xr.open_dataarray(fn, cache=False)
     output = output.compute()
     if 'time' not in output.coords:

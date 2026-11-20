@@ -3,6 +3,7 @@ import sys
 
 from qnt.log import log_info, log_err
 from qnt.data.common import *
+import xarray as xr
 
 
 def load_list(
@@ -123,7 +124,7 @@ def load_spx_data(assets: tp.List[tp.Union[dict,str]] = None,
     return load_data(assets, min_date, max_date, dims, forward_order, tail, stocks_type='SPX500')
 
 
-def adjust_by_splits(data, make_copy=True):
+def adjust_by_splits(data: xr.DataArray, make_copy: bool = True) -> xr.DataArray:
     """
     :param data: xarray
     :param make_copy: if True the initial data isn't changed
@@ -142,7 +143,7 @@ def adjust_by_splits(data, make_copy=True):
     return data.transpose(*dims)
 
 
-def restore_origin_data(data, make_copy=True):
+def restore_origin_data(data: xr.DataArray, make_copy: bool = True) -> xr.DataArray:
     """
     :param data: xarray
     :param make_copy: if True the initial data isn't changed
@@ -254,7 +255,7 @@ def load_origin_data(assets=None, min_date=None, max_date=None,
     return whole.dropna(ds.TIME, how='all')
 
 
-def load_origin_data_chunk(assets, min_date, max_date, stocks_type):  # min_date and max_date - iso date str
+def load_origin_data_chunk(assets: list[str], min_date: str, max_date: str, stocks_type: str) -> xr.DataArray | None:  # min_date and max_date - iso date str
     params = {
         'assets': assets,
         'min_date': min_date,

@@ -5,6 +5,7 @@ There are metrics from https://blockchain.com
 """
 
 from qnt.data.common import *
+import xarray as xr
 
 
 def load_list():
@@ -26,7 +27,7 @@ def load_data(
         max_date: tp.Union[str, datetime.date, None] = None,
         tail: tp.Union[datetime.timedelta, float, int] = DEFAULT_TAIL,
         forward_order: bool = True,
-):
+) -> xr.DataArray:
     """
     Loads metric timeseries (origin: https://blockchain.com)
 

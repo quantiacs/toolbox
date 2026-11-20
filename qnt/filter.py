@@ -4,7 +4,7 @@ import qnt.ta as qnta
 import qnt.stats as qnstats
 
 
-def rank_assets_by(data, criterion, top_assets, ascending):
+def rank_assets_by(data: xr.DataArray, criterion: xr.DataArray, top_assets: int, ascending: bool) -> xr.DataArray:
     """
     Rank assets based on a specified criterion. Returns a DataArray where top ranked assets are marked with a '1'.
 
@@ -29,7 +29,7 @@ def rank_assets_by(data, criterion, top_assets, ascending):
     return volatility_ranks.fillna(0)
 
 
-def calc_rolling_metric(condition, rolling_window, metric="std"):
+def calc_rolling_metric(condition: xr.DataArray, rolling_window: int, metric: str = "std") -> xr.DataArray:
     """
     Compute a rolling metric (standard deviation or mean) over a specified window for a given condition.
 
@@ -49,7 +49,7 @@ def calc_rolling_metric(condition, rolling_window, metric="std"):
         raise ValueError(f"Unsupported metric: {metric}")
 
 
-def filter_volatility(data, rolling_window, top_assets, metric="std", ascending=True):
+def filter_volatility(data: xr.DataArray, rolling_window: int, top_assets: int, metric: str = "std", ascending: bool = True) -> xr.DataArray:
     """
     Filter and rank assets based on volatility over a rolling window.
 
@@ -68,7 +68,7 @@ def filter_volatility(data, rolling_window, top_assets, metric="std", ascending=
     return volatility_ranks
 
 
-def filter_sharpe_ratio(data, weights, top_assets):
+def filter_sharpe_ratio(data: xr.DataArray, weights: xr.DataArray, top_assets: int) -> xr.DataArray:
     """
     Filter and rank assets based on the Sharpe Ratio.
 
@@ -84,7 +84,7 @@ def filter_sharpe_ratio(data, weights, top_assets):
     return sharpe_ratio_ranks
 
 
-def filter_volatility_rolling(data, weights, top_assets, rolling_window, metric="std", ascending=True):
+def filter_volatility_rolling(data: xr.DataArray, weights: xr.DataArray, top_assets: int, rolling_window: int, metric: str = "std", ascending: bool = True) -> xr.DataArray:
     """
     Filter and rank assets based on their volatility, calculated over a rolling window.
 

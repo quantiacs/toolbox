@@ -563,11 +563,11 @@ def extract_time_series(data):
         return data, data.time.values
 
 
-def is_submitted():
+def is_submitted() -> bool:
     return os.environ.get("SUBMISSION_ID", "") != ""
 
 
-def is_multi_pass_mode_enabled():
+def is_multi_pass_mode_enabled() -> bool:
     return os.environ.get("MULTI_PASS_MODE_ENABLED", "") != ""
 
 
@@ -613,7 +613,7 @@ def analyze_results(output, data, kind, build_plots, start=None, check_correlati
         build_plots_dash(output, stat_global, stat_per_asset)
 
 
-def build_plots_dash(output, stat_global, stat_per_asset):
+def build_plots_dash(output: xr.DataArray, stat_global: xr.DataArray, stat_per_asset: xr.DataArray) -> None:
     log_info("---")
     print("Build plots...")
     try:
@@ -756,7 +756,7 @@ def build_plots_dash(output, stat_global, stat_per_asset):
         logging.exception("can't start dash")
 
 
-def build_plots_jupyter(output, stat_global, stat_per_asset):
+def build_plots_jupyter(output: xr.DataArray, stat_global: xr.DataArray, stat_per_asset: xr.DataArray) -> None:
     print("Build plots...")
     log_info("---")
 
@@ -765,7 +765,7 @@ def build_plots_jupyter(output, stat_global, stat_per_asset):
         tail_r = 10
         tail_c = 10
 
-        def show_table(row_offset, column_offset):
+        def show_table(row_offset: int, column_offset: int) -> None:
             try:
                 from IPython.display import display
                 display(output.iloc[row_offset:row_offset + tail_r, column_offset:column_offset + tail_c])
@@ -796,7 +796,7 @@ def build_plots_jupyter(output, stat_global, stat_per_asset):
         stat = stat.to_pandas()
         tail = 10
 
-        def show_table(offset):
+        def show_table(offset: int) -> None:
             try:
                 from IPython.display import display
                 display(stat[offset:offset + tail])
@@ -819,7 +819,7 @@ def build_plots_jupyter(output, stat_global, stat_per_asset):
         else:
             show_table(len(stat) - tail)
 
-    def show_asset_stat(asset):
+    def show_asset_stat(asset: str) -> None:
         if asset in stat_per_asset.asset.values.tolist():
             out = output.sel(asset=[asset])
             stat = stat_per_asset.sel(asset=asset)

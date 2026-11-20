@@ -11,11 +11,13 @@ from tabulate import tabulate
 import numba
 import sys, os
 from qnt.output import normalize
+from collections.abc import Hashable
+import numpy.typing as npt
 
 EPS = 10 ** -7
 
 
-def calc_slippage(data, period_days=14, fract=None, points_per_year=None):
+def calc_slippage(data: xr.DataArray, period_days: int = 14, fract: float | None = None, points_per_year: int | None = None) -> xr.DataArray:
     """
     :param data: xarray with historical data
     :param period_days: period for atr
@@ -230,7 +232,7 @@ def calc_relative_return_np(WEIGHT, UNLOCKED, OPEN, CLOSE, SLIPPAGE, DIVS, ROLL,
     return RR
 
 
-def arrange_data(data, target_weights, per_asset, *additional_series):
+def arrange_data(data: xr.DataArray, target_weights: xr.DataArray, per_asset: bool, *additional_series: xr.DataArray) -> tuple[xr.DataArray, ...]:
     """
     arranges data for proper calculations
     :param per_asset:
@@ -271,7 +273,7 @@ def arrange_data(data, target_weights, per_asset, *additional_series):
     return (adjusted_data, target_weights, *ra2)
 
 
-def calc_equity(relative_return):
+def calc_equity(relative_return: xr.DataArray) -> xr.DataArray:
     """
     :param relative_return: daily return
     :return: daily portfolio equity
@@ -279,7 +281,7 @@ def calc_equity(relative_return):
     return (relative_return + 1).cumprod(ds.TIME)
 
 
-def calc_volatility(relative_return, max_periods=None, min_periods=2):
+def calc_volatility(relative_return: xr.DataArray, max_periods: int | None = None, min_periods: int = 2) -> xr.DataArray:
     """
     :param relative_return: daily return
     :param max_periods: maximal number of days
@@ -293,7 +295,7 @@ def calc_volatility(relative_return, max_periods=None, min_periods=2):
     return relative_return.rolling({ds.TIME: max_periods}, min_periods=min_periods).std()
 
 
-def calc_volatility_annualized(relative_return, max_periods=None, min_periods=2, points_per_year=None):
+def calc_volatility_annualized(relative_return: xr.DataArray, max_periods: int | None = None, min_periods: int = 2, points_per_year: int | None = None) -> xr.DataArray:
     """
     :param relative_return: daily return
     :param min_periods: minimal number of days
@@ -307,7 +309,7 @@ def calc_volatility_annualized(relative_return, max_periods=None, min_periods=2,
         points_per_year, 1. / 2)
 
 
-def calc_underwater(equity):
+def calc_underwater(equity: xr.DataArray) -> xr.DataArray:
     """
     :param equity: daily portfolio equity
     :return: daily underwater
@@ -316,7 +318,7 @@ def calc_underwater(equity):
     return equity / mx - 1
 
 
-def calc_max_drawdown(underwater):
+def calc_max_drawdown(underwater: xr.DataArray) -> xr.DataArray:
     """
     :param underwater: daily underwater
     :return: daily maximum drawdown
@@ -324,8 +326,8 @@ def calc_max_drawdown(underwater):
     return (underwater).rolling({ds.TIME: len(underwater)}, min_periods=1).min()
 
 
-def calc_sharpe_ratio_annualized(relative_return, max_periods=None, min_periods=2, points_per_year=None,
-                                 mean_estimator="geometric"):
+def calc_sharpe_ratio_annualized(relative_return: xr.DataArray, max_periods: int | None = None, min_periods: int = 2, points_per_year: int | None = None,
+                                 mean_estimator: str = "geometric") -> xr.DataArray:
     """
     :param relative_return: daily return
     :param max_periods: maximal number of days
@@ -383,7 +385,7 @@ def calc_mean_return_annualized(relative_return, max_periods=None, min_periods=1
                     points_per_year) - 1
 
 
-def calc_simple_mean_return_annualized(relative_return, max_periods=None, min_periods=1, points_per_year=None):
+def calc_simple_mean_return_annualized(relative_return: xr.DataArray, max_periods: int | None = None, min_periods: int = 1, points_per_year: int | None = None) -> xr.DataArray:
     """
     :param relative_return: daily return
     :param max_periods: maximal number of days
@@ -401,7 +403,7 @@ def calc_simple_mean_return_annualized(relative_return, max_periods=None, min_pe
     return relative_return.rolling({ds.TIME: max_periods}, min_periods=min_periods).mean(skipna=True) * points_per_year
 
 
-def calc_bias(portfolio_history, per_asset=False):
+def calc_bias(portfolio_history: xr.DataArray, per_asset: bool = False) -> xr.DataArray:
     """
     :param per_asset:
     :param portfolio_history: portfolio weights set for every day
@@ -417,7 +419,7 @@ def calc_bias(portfolio_history, per_asset=False):
     return res
 
 
-def calc_instruments(portfolio_history, per_asset=False):
+def calc_instruments(portfolio_history: xr.DataArray, per_asset: bool = False) -> xr.DataArray:
     """
     :param per_asset:
     :param portfolio_history: portfolio weights set for every day
@@ -435,8 +437,8 @@ def calc_instruments(portfolio_history, per_asset=False):
     return ic
 
 
-def calc_avg_turnover(portfolio_history, equity, data, max_periods=None, min_periods=1, per_asset=False,
-                      points_per_year=None):
+def calc_avg_turnover(portfolio_history: xr.DataArray, equity: xr.DataArray, data: xr.DataArray, max_periods: int | None = None, min_periods: int = 1, per_asset: bool = False,
+                      points_per_year: int | None = None) -> xr.DataArray:
     '''
     Calculates average capital turnover, all args must be adjusted
     :param portfolio_history: history of portfolio changes
@@ -481,8 +483,8 @@ def calc_avg_turnover(portfolio_history, equity, data, max_periods=None, min_per
     return turnover
 
 
-def calc_avg_holding_time(portfolio_history,
-                          max_periods=None, min_periods=1, per_asset=False, points_per_year=None):
+def calc_avg_holding_time(portfolio_history: xr.DataArray,
+                          max_periods: int | None = None, min_periods: int = 1, per_asset: bool = False, points_per_year: int | None = None) -> xr.DataArray:
     '''
     Calculates holding time.
     :param portfolio_history:
@@ -576,7 +578,7 @@ def calc_holding_log_np_nb(weights: np.ndarray) -> np.ndarray:  # , equity: np.n
     return holding_log
 
 
-def calc_non_liquid(data, portfolio_history):
+def calc_non_liquid(data: xr.DataArray, portfolio_history: xr.DataArray) -> xr.DataArray:
     (adj_data, adj_ph) = arrange_data(data, portfolio_history, False)
     if f.IS_LIQUID in adj_data.coords[ds.FIELD]:
         non_liquid = adj_ph.where(adj_data.loc[f.IS_LIQUID] == 0)
@@ -604,7 +606,7 @@ def find_missed_dates(output, data):
     return missed
 
 
-def calc_avg_points_per_year(data: xr.DataArray):
+def calc_avg_points_per_year(data: xr.DataArray) -> int:
     if len(data.time) < 251:
         if data.name == 'crypto':
             return round(365.25 * 24)
@@ -619,7 +621,7 @@ def calc_avg_points_per_year(data: xr.DataArray):
     return round(365.25 * 24 / dh)
 
 
-def get_default_is_period(data):
+def get_default_is_period(data: xr.DataArray) -> int:
     isp = get_default_is_period_for_type(data.name)
     if isp is not None:
         return isp
@@ -627,7 +629,7 @@ def get_default_is_period(data):
     return (points_per_year * 5)
 
 
-def get_default_is_period_for_type(name):
+def get_default_is_period_for_type(name: Hashable) -> int | None:
     if name == 'stocks_s&p500':
         return int(get_env('IS_STOCKS_S&P500', '4536', True))
     if name == 'stocks_nasdaq100':
@@ -645,7 +647,7 @@ def get_default_is_period_for_type(name):
     return None
 
 
-def get_default_is_start_date_for_type(name):
+def get_default_is_start_date_for_type(name: Hashable) -> str | None:
     if name == 'stocks_s&p500':
         return get_env('SD_STOCKS_S&P500', '2006-01-01', True)
     if name == 'stocks_nasdaq100':
@@ -663,7 +665,7 @@ def get_default_is_start_date_for_type(name):
     return None
 
 
-def get_default_slippage(data):
+def get_default_slippage(data: xr.DataArray) -> float:
     if data.name == 'stocks_s&p500':
         return float(get_env('SL_STOCKS_S&P500', '0.05', True))
     if data.name == 'stocks_nasdaq100':
@@ -681,7 +683,7 @@ def get_default_slippage(data):
     return 0.05
 
 
-def get_default_max_exposure(name):
+def get_default_max_exposure(name: Hashable) -> float:
     if name == 'stocks_s&p500':
         return float(get_env('ME_STOCKS_S&P500', '0.1', True))
     elif name == 'stocks_nasdaq100':
@@ -690,7 +692,7 @@ def get_default_max_exposure(name):
         return 1.0
 
 
-def calc_points_per_day(days_per_year):
+def calc_points_per_day(days_per_year: int) -> int:
     if days_per_year < 400:
         return 1
     else:
@@ -714,10 +716,10 @@ class StatFields:
 stf = StatFields
 
 
-def calc_stat(data, portfolio_history,
-              slippage_factor=None, roll_slippage_factor=None,
-              min_periods=1, max_periods=None,
-              per_asset=False, points_per_year=None):
+def calc_stat(data: xr.DataArray, portfolio_history: xr.DataArray,
+              slippage_factor: float | None = None, roll_slippage_factor: float | None = None,
+              min_periods: int = 1, max_periods: int | None = None,
+              per_asset: bool = False, points_per_year: int | None = None) -> xr.DataArray:
     """
     :param data: xarray with historical data, data must be split adjusted
     :param portfolio_history: portfolio weights set for every day
@@ -805,7 +807,7 @@ def calc_stat(data, portfolio_history,
     return stat.transpose(*dims)
 
 
-def calc_sector_distribution(portfolio_history, timeseries=None, kind=None):
+def calc_sector_distribution(portfolio_history: xr.DataArray, timeseries: npt.NDArray[np.datetime64] | None = None, kind: Hashable | None = None) -> xr.DataArray:
     """
     :param portfolio_history: portfolio weights set for every day
     :param timeseries: time range
@@ -882,7 +884,7 @@ def calc_sector_distribution(portfolio_history, timeseries=None, kind=None):
     return sector_distr
 
 
-def check_correlation(portfolio_history, data, print_stack_trace=True):
+def check_correlation(portfolio_history: xr.DataArray, data: xr.DataArray, print_stack_trace: bool = True) -> None:
     """ Checks correlation for current output. """
     track_event("CHECK_CORRELATION")
     portfolio_history = output_normalize(portfolio_history)
@@ -1002,11 +1004,11 @@ def calc_correlation(relative_returns, suppress_exception=True, competition_type
             raise e
 
 
-def check_exposure(portfolio_history,
-                   soft_limit=0.05, hard_limit=0.1,
-                   days_tolerance=0.02, excess_tolerance=0.02,
-                   avg_period=252, check_period=252 * 5
-                   ):
+def check_exposure(portfolio_history: xr.DataArray,
+                   soft_limit: float = 0.05, hard_limit: float = 0.1,
+                   days_tolerance: float = 0.02, excess_tolerance: float = 0.02,
+                   avg_period: int = 252, check_period: int = 252 * 5
+                   ) -> bool:
     """
     Checks exposure according to the submission filters.
     :param portfolio_history: output DataArray
@@ -1054,7 +1056,7 @@ def check_exposure(portfolio_history,
         return False
 
 
-def calc_exposure(portfolio_history):
+def calc_exposure(portfolio_history: xr.DataArray) -> xr.DataArray:
     """
     Calculates exposure per position (range: 0..1)
     :param portfolio_history:

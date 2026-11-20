@@ -4,6 +4,7 @@ import pandas as pd
 import gzip
 
 from qnt.log import log_info, log_err, Settings as LogSettings
+from collections.abc import Hashable
 
 
 def normalize(output, per_asset=False):
@@ -29,7 +30,7 @@ def normalize(output, per_asset=False):
     return output
 
 
-def clean(output, data, kind=None, debug=True):
+def clean(output: xr.DataArray, data: xr.DataArray, kind: Hashable | None = None, debug: bool = True) -> xr.DataArray:
     """
     Checks the output and fixes common errors:
         - liquidity
@@ -164,7 +165,7 @@ def clean(output, data, kind=None, debug=True):
     return output
 
 
-def check(output, data, kind=None, check_correlation=True):
+def check(output: xr.DataArray, data: xr.DataArray, kind: Hashable | None = None, check_correlation: bool = True) -> None:
     """
     This function checks your output and warn you if it contains errors.
     :return:

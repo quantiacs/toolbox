@@ -14,7 +14,7 @@ log_err("qnt.stepper is deprecated and will be removed. see qnt.backtester")
 class SimpleStrategy:
     init_data_length = 0 # optional - data length for init
 
-    def init(self, data):
+    def init(self, data: xr.DataArray | None) -> None:
         """
         optional
 
@@ -26,7 +26,7 @@ class SimpleStrategy:
         """
         pass
 
-    def step(self, data):
+    def step(self, data: xr.DataArray) -> xr.DataArray:
         """
         process one step of strategy test
 

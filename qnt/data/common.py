@@ -18,6 +18,7 @@ from qnt.log import log_info, log_err
 import pickle, hashlib
 import io
 import progressbar
+from collections.abc import Mapping
 
 MAX_DATE_LIMIT: tp.Union[datetime.date, None] = None
 MAX_DATETIME_LIMIT: tp.Union[datetime.datetime, None] = None
@@ -54,7 +55,7 @@ TIMEOUT = 60
 RETRY_DELAY = 1
 
 
-def get_env(key, def_val, silent=False):
+def get_env(key: str, def_val: str, silent: bool = False) -> str:
     if key in os.environ:
         return os.environ[key]
     else:
@@ -67,7 +68,7 @@ ACCESS_KEY = get_env('API_KEY', '')
 BASE_URL = get_env('DATA_BASE_URL', 'https://data-api.quantiacs.io/')
 ORIGIN_BASE_URL=BASE_URL
 
-def request_with_retry(uri, data):
+def request_with_retry(uri: str, data: bytes | None) -> bytes:
     url = urljoin(BASE_URL, uri)
     cached = cache_get(url, data)
     if cached is not None:
@@ -123,7 +124,7 @@ def parse_date(dt: tp.Union[None, str, datetime.datetime, datetime.date], limit:
     return res
 
 
-def parse_tail(tail: tp.Union[datetime.timedelta, int]):
+def parse_tail(tail: tp.Union[datetime.timedelta, int]) -> datetime.timedelta:
     return tail if type(tail) == datetime.timedelta else datetime.timedelta(days=int(tail))
 
 
@@ -148,7 +149,7 @@ def datetime_to_hours_str(dt: datetime.datetime) -> str:
     return dt.strftime("%Y-%m-%dT%H")
 
 
-def parse_max_datetime_from_url(url):
+def parse_max_datetime_from_url(url: str) -> datetime.datetime | None:
     r = re.compile("^.+/(\\d{4}-\\d{2}-\\d{2}T\\d{2})/{0,1}$")
     m = r.match(url)
     if m is not None:
@@ -210,7 +211,7 @@ def cache_put(value, *args):
     pickle.dump(value, gzip.open(value_fn, 'wb', compresslevel=5))
 
 
-def crop_cache():
+def crop_cache() -> None:
     global cache_min_mod_time
     if not os.path.isdir(CACHE_DIR):
         os.makedirs(CACHE_DIR, exist_ok=True)
@@ -242,7 +243,7 @@ if MAX_DATE_LIMIT is None:
     MAX_DATE_LIMIT = None if MAX_DATETIME_LIMIT is None else MAX_DATETIME_LIMIT.date()
 
 
-def set_max_datetime(dt):
+def set_max_datetime(dt: str | datetime.datetime | datetime.date | np.datetime64 | None) -> None:
     global BASE_URL, MAX_DATETIME_LIMIT, MAX_DATE_LIMIT
     if dt is not None:
         host = ORIGIN_BASE_URL.split('/last/')[0]
@@ -272,7 +273,7 @@ if api_key != 'default':
 sent_events = set()
 
 
-def track_event(event):
+def track_event(event: str) -> None:
     if os.environ.get("SUBMISSION_ID", '') != '':
         return
     if event in sent_events:
@@ -286,7 +287,7 @@ def track_event(event):
     t.start()
 
 
-def get_url_silent(url):
+def get_url_silent(url: str) -> None:
     try:
         urllib.request.urlopen(url)
     except:
@@ -302,7 +303,7 @@ if __name__ == '__main__':
 
 # TODO Strange stuff, need to check usage
 
-def from_xarray_3d_to_dict_of_pandas_df(xarray_data):
+def from_xarray_3d_to_dict_of_pandas_df(xarray_data: xr.DataArray) -> dict[str, pd.DataFrame]:
     assets_names = xarray_data.coords[ds.ASSET].values
     pandas_df_dict = {}
     for asset_name in assets_names:
@@ -311,14 +312,14 @@ def from_xarray_3d_to_dict_of_pandas_df(xarray_data):
     return pandas_df_dict
 
 
-def from_dict_to_xarray_1d(weights):
+def from_dict_to_xarray_1d(weights: Mapping[str, float]) -> xr.DataArray:
     weights_assets_list = [key for key in weights]
     weights_values_list = [weights[key] for key in weights]
 
     return xr.DataArray(weights_values_list, dims=[ds.ASSET], coords={ds.ASSET: weights_assets_list})
 
 
-def filter_liquids_xarray_assets_dataarray(assets_xarray_dataarray):
+def filter_liquids_xarray_assets_dataarray(assets_xarray_dataarray: xr.DataArray) -> xr.DataArray:
     liquid_xarray_assets_dataarray = assets_xarray_dataarray \
         .where(assets_xarray_dataarray.loc[:, 'is_liquid', :] == 1) \
         .dropna(ds.TIME, how='all').dropna(ds.ASSET, how='all')
@@ -326,7 +327,7 @@ def filter_liquids_xarray_assets_dataarray(assets_xarray_dataarray):
     return liquid_xarray_assets_dataarray
 
 
-def check_weights_xarray_dataarray_for_nonliquids(xarray_weights_dataarray, xarray_assets_dataarray):
+def check_weights_xarray_dataarray_for_nonliquids(xarray_weights_dataarray: xr.DataArray, xarray_assets_dataarray: xr.DataArray) -> None:
     non_liquid_weights = xarray_weights_dataarray.where(xarray_assets_dataarray[0].loc['is_liquid', :] == 0)
     non_liquid_weights = non_liquid_weights.where(non_liquid_weights != 0)
     non_liquid_weights = non_liquid_weights.dropna(ds.ASSET)
@@ -334,7 +335,7 @@ def check_weights_xarray_dataarray_for_nonliquids(xarray_weights_dataarray, xarr
         raise Exception(non_liquid_weights.coords[ds.ASSET].values)
 
 
-def exclude_weights_xarray_dataarray_from_nonliquids(weights_xarray_dataarray, assets_xarray_dataarray):
+def exclude_weights_xarray_dataarray_from_nonliquids(weights_xarray_dataarray: xr.DataArray, assets_xarray_dataarray: xr.DataArray) -> xr.DataArray:
     liquid_weights_xarray_dataarray = weights_xarray_dataarray \
         .where(assets_xarray_dataarray[0].loc['is_liquid', :] == 1) \
         .dropna(ds.ASSET, how='all')

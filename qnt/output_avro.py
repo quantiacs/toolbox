@@ -32,9 +32,10 @@ import numpy as np
 import xarray as xr
 import pandas as pd
 from qnt.data import ds
+from collections.abc import Iterable
 
 
-def convert_output_to_avro_record(output):
+def convert_output_to_avro_record(output: xr.DataArray) -> bytes:
     bio = BytesIO()
     encoder = aio.BinaryEncoder(bio)
 
@@ -61,7 +62,7 @@ def write_output_to_encoder(encoder, output):
     encoder.write_int(0)
 
 
-def convert_avro_record_to_output(avr_bytes):
+def convert_avro_record_to_output(avr_bytes: bytes) -> xr.DataArray:
     bio = BytesIO(avr_bytes)
     decoder = aio.BinaryDecoder(bio)
 
@@ -92,17 +93,17 @@ def read_output_from_decoder(decoder):
     return xr.DataArray(data, dims=[ds.TIME, ds.ASSET], coords={ds.TIME: time, ds.ASSET: asset})
 
 
-def output_to_avro_file(output):
+def output_to_avro_file(output: xr.DataArray) -> bytes:
     return merge_output_records_to_file([convert_output_to_avro_record(output)])
 
 
-def avro_file_to_output(avf_bytes):
+def avro_file_to_output(avf_bytes: bytes) -> xr.DataArray:
     outputs = read_outputs_from_file(avf_bytes)
     assert len(outputs) == 1
     return outputs[0]
 
 
-def merge_output_records_to_file(records):
+def merge_output_records_to_file(records: Iterable[bytes]) -> bytes:
     bio = BytesIO()
 
     schema = avs.parse(json.dumps(output_schema))

@@ -1,7 +1,9 @@
 from qnt.data import load_data as origin_load_data, write_output as origin_write_output, ds
+import pandas as pd
+import datetime
 
 
-def load_data(assets, min_date='2007-01-01', max_date=None):
+def load_data(assets, min_date: str | datetime.date | None = '2007-01-01', max_date: str | datetime.date | None = None) -> dict[str, pd.DataFrame]:
     ''' Loads data in dictionary. Key - field (close, open, low, high), value - dataframe (rows - time, columns - tickers)'''
     data = origin_load_data(assets, min_date, max_date, (ds.FIELD, ds.TIME, ds.ASSET))
     res = {}

@@ -15,7 +15,7 @@ def translate_asset_to_user_id(asset):
     return get_or_create_translation(asset['id'], asset.get('exchange', 'GLOBAL') + ':' + asset['symbol'])
 
 
-def load_id_translation_table():
+def load_id_translation_table() -> None:
     global server_id_to_user_id, user_id_to_server_id
     if server_id_to_user_id is not None:
         return
@@ -37,7 +37,7 @@ def load_id_translation_table():
                         user_id_to_server_id[entry['user_id']] = entry['server_id']
 
 
-def get_or_create_translation(server_id, preferred_user_id):
+def get_or_create_translation(server_id: str, preferred_user_id: str) -> str:
     if not USE_ID_TRANSLATION:
         return server_id
 
@@ -68,21 +68,21 @@ def get_or_create_translation(server_id, preferred_user_id):
     return user_id
 
 
-def translate_user_id_to_server_id(user_id):
+def translate_user_id_to_server_id(user_id: str) -> str:
     if not USE_ID_TRANSLATION:
         return user_id
     load_id_translation_table()
     return user_id_to_server_id.get(user_id, user_id)
 
 
-def translate_server_id_to_user_id(server_id):
+def translate_server_id_to_user_id(server_id: str) -> str:
     if not USE_ID_TRANSLATION:
         return server_id
     load_id_translation_table()
     return server_id_to_user_id.get(server_id, server_id)
 
 
-def is_asset_ids_cache_exist():
+def is_asset_ids_cache_exist() -> bool:
     global server_id_to_user_id, user_id_to_server_id
     if server_id_to_user_id is not None and user_id_to_server_id is not None:
         return True

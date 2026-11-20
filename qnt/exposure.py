@@ -3,12 +3,12 @@ import xarray as xr
 import numpy as np
 
 
-def drop_bad_days(weights, max_weight = 0.049):
+def drop_bad_days(weights: xr.DataArray, max_weight: float = 0.049) -> xr.DataArray:
     exposure = qnstats.calc_exposure(weights)
     return weights.where(exposure.max('asset') < max_weight).fillna(0)
 
 
-def mix_weights(primary, secondary, max_weight = 0.049):
+def mix_weights(primary: xr.DataArray, secondary: xr.DataArray, max_weight: float = 0.049) -> xr.DataArray:
     primary, secondary = xr.align(primary, secondary, join='outer')
 
     primary = primary.fillna(0)
@@ -37,11 +37,11 @@ def mix_weights(primary, secondary, max_weight = 0.049):
     return mix
 
 
-def cut_big_positions(weights, max_weight = 0.049):
+def cut_big_positions(weights: xr.DataArray, max_weight: float = 0.049) -> xr.DataArray:
     return xr.where(abs(weights) > max_weight, np.sign(weights)*max_weight, weights)
 
 
-def normalize_by_max_exposure(weights, max_exposure=0.1):
+def normalize_by_max_exposure(weights: xr.DataArray, max_exposure: float = 0.1) -> xr.DataArray:
     daily_max = abs(weights).max("asset")
     normalizer = xr.where(daily_max > max_exposure, daily_max / max_exposure, 1)
     return weights / normalizer

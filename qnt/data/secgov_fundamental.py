@@ -473,11 +473,11 @@ def build_ev_divide_by_s(fundamental_facts: xr.DataArray) -> xr.DataArray:
     return ev_divide_by_s
 
 
-def get_all_indicator_names():
+def get_all_indicator_names() -> list[str]:
     return list(GLOBAL_INDICATORS.keys())
 
 
-def get_complex_indicator_names():
+def get_complex_indicator_names() -> list[str]:
     return ['market_capitalization',
             'ebitda_use_income_before_taxes',
             'ebitda_use_operating_income',
@@ -493,13 +493,13 @@ def get_complex_indicator_names():
             'roe']
 
 
-def get_standard_indicator_names():
+def get_standard_indicator_names() -> list[str]:
     all_names = get_all_indicator_names()
     complex_names = get_complex_indicator_names()
     return [name for name in all_names if name not in complex_names]
 
 
-def get_annual_indicator_names():
+def get_annual_indicator_names() -> list[str]:
     annual_indicator_names = []
 
     for indicator_name, indicator_data in GLOBAL_INDICATORS.items():

@@ -5,6 +5,7 @@ from qnt.data import sort_and_crop_output
 import datetime
 import qnt.data.common as qdc
 from qnt.log import log_info, log_err
+from collections.abc import Callable
 
 FORWARD_LOOKING_TEST_OFFSET = 182
 FORWARD_LOOKING_TEST_DELTA = 10 ** -7
@@ -13,7 +14,7 @@ FORWARD_LOOKING_TEST_DELTA = 10 ** -7
 log_err("qnt.forward_looking is deprecated and will be removed. see qnt.backtester")
 
 
-def load_data_calc_output_and_check_forward_looking(strategy):
+def load_data_calc_output_and_check_forward_looking(strategy: Callable[[], xr.DataArray]) -> xr.DataArray:
     """
     :param strategy: function with data loading and output calculation
     :return: whole output
@@ -40,7 +41,7 @@ def load_data_calc_output_and_check_forward_looking(strategy):
     return whole_output
 
 
-def calc_output_and_check_forward_looking(data, strategy):
+def calc_output_and_check_forward_looking(data: xr.DataArray, strategy: Callable[[xr.DataArray], xr.DataArray]) -> xr.DataArray:
     """
     :param data: loaded data xarray
     :param strategy: function, that calculates outputs using provided data
@@ -72,7 +73,7 @@ def calc_output_and_check_forward_looking(data, strategy):
     return whole_output
 
 
-def check_forward_looking(cropped_output, whole_output):
+def check_forward_looking(cropped_output: xr.DataArray, whole_output: xr.DataArray) -> bool:
     cropped_output = sort_and_crop_output(cropped_output)
     whole_output = sort_and_crop_output(whole_output)
 

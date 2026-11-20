@@ -69,7 +69,7 @@ def optimize(target_function, argument_generator, result_to_weight, workers=1):
     with progressbar.ProgressBar(max_value=length, poll_interval=1) as bar:
         bar.update(0)
 
-        def pull_out_queue(final=False):
+        def pull_out_queue(final: bool = False) -> None:
             while not out_queue.empty() or final and bar.value < bar.max_value:
                 res = out_queue.get()
                 iterations.append(dict(args=res[0],result=res[1],weight=res[2],exception=res[3]))
@@ -175,7 +175,7 @@ class IterWithLen(object):
         self.wrappee = wrappee
         self.length = length
 
-    def __len__(self):
+    def __len__(self) -> int:
         return self.length
 
     def __iter__(self):
@@ -236,7 +236,7 @@ def build_plot_jupyter(results):
 
     data, field_list = prepare_data_for_chart(results)
 
-    def show_plot(coord_x=field_list[0], coord_y=field_list[1], coord_z=field_list[2], coord_color=field_list[3]):
+    def show_plot(coord_x: str = field_list[0], coord_y: str = field_list[1], coord_z: str = field_list[2], coord_color: str = field_list[3]) -> None:
         fig = build_plotly_scatter3d(data, field_list, coord_x, coord_y, coord_z, coord_color, None, None)
         fig.update_layout(height=500)
         widget = go.FigureWidget(fig)
