@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
-from typing import Any, TypeAlias
 
 import numpy as np
 import pandas as pd
@@ -11,11 +10,8 @@ import pytest
 import xarray as xr
 
 from qnt.data import secgov_fundamental as sf
-
-AssetInfo: TypeAlias = dict[str, str]
-SecFact: TypeAlias = dict[str, Any]
-IndicatorSpec: TypeAlias = dict[str, Any]
-Point: TypeAlias = tuple[float | None, dt.datetime]
+from qnt.data.secgov import SecFact
+from qnt.data.secgov_indicators import AssetInfo, Point, SeriesDict
 
 FACT_A = "us-gaap:Assets"
 FACT_B = "us-gaap:StockholdersEquity"
@@ -45,7 +41,7 @@ def make_market(times: list[str], assets: list[str], name: str | None = None) ->
     )
 
 
-def identity_builder(facts: list[str]) -> dict[str, IndicatorSpec]:
+def identity_builder(facts: list[str]) -> dict[str, sf.IndicatorSpec]:
     def build(data: xr.DataArray) -> xr.DataArray:
         return data.sel(field=facts[0])
 
@@ -135,6 +131,10 @@ def run(
         build_instant_strategy=strategy,
     )
     return result, sc
+
+
+def cell(result: xr.DataArray, asset: str, fact: str = FACT_A) -> pd.Series[float]:
+    return result.sel(asset=asset, field=fact).to_series()
 
 
 def values(result: xr.DataArray, asset: str = "AAA", fact: str = FACT_A) -> list[float]:
@@ -272,6 +272,23 @@ def test_empty_series_leaves_nan(monkeypatch: pytest.MonkeyPatch) -> None:
     assert_values(values(result), [NAN] * 4)
 
 
+def test_facts_not_in_axis_assets_are_not_requested(monkeypatch: pytest.MonkeyPatch) -> None:
+    sc = Scenario(
+        points={},
+        cik_order=[],
+        assets=[asset("AAA", "c1"), asset("OUT", "c9")],
+    )
+    install(monkeypatch, sc, [FACT_A])
+    sf.get_computed_facts(make_market(TIMES, ASSETS), ["ind"], "ltm", identity_builder([FACT_A]))
+    ciks, facts, kwargs = sc.load_facts_calls[0]
+    assert ciks == ["c1"]
+    assert facts == [FACT_A]
+    assert kwargs["min_date"] == dt.date(2020, 1, 2) - dt.timedelta(days=730)
+    assert kwargs["max_date"] == dt.date(2020, 1, 7)
+    assert kwargs["skip_segment"] is False
+    assert kwargs["group_by_cik"] is True
+
+
 def test_default_builders_used_when_none(monkeypatch: pytest.MonkeyPatch) -> None:
     sc = Scenario(
         points={("c1", FACT_A): [("2020-01-03", 5.0)]},
@@ -318,6 +335,61 @@ def test_unsorted_time_axis_behaviour_is_pinned(monkeypatch: pytest.MonkeyPatch)
     times = ["2020-01-06", "2020-01-02", "2020-01-03"]
     with pytest.raises(KeyError):
         run(monkeypatch, {("c1", FACT_A): [("2020-01-04", 1.0)]}, {"c1": "AAA"}, times=times)
+
+
+def grid(result: xr.DataArray, fact: str = FACT_A) -> list[list[float]]:
+    return [
+        [float(v) for v in row] for row in result.sel(field=fact).transpose("time", "asset").values
+    ]
+
+
+DUP_TIMES = ["2020-01-02", "2020-01-03", "2020-01-03", "2020-01-06"]
+
+
+def test_duplicate_time_label_written_to_all_duplicates(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.warns(UserWarning, match="'time'"):
+        result, _ = run(
+            monkeypatch, {("c1", FACT_A): [("2020-01-03", 7.0)]}, {"c1": "AAA"}, times=DUP_TIMES
+        )
+    assert_values(values(result), [NAN, 7.0, 7.0, NAN])
+
+
+def test_date_before_duplicate_time_label_written_to_all_duplicates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    times = ["2020-01-02", "2020-01-06", "2020-01-06", "2020-01-07"]
+    with pytest.warns(UserWarning, match="'time'"):
+        result, _ = run(
+            monkeypatch, {("c1", FACT_A): [("2020-01-03", 7.0)]}, {"c1": "AAA"}, times=times
+        )
+    assert_values(values(result), [NAN, 7.0, 7.0, NAN])
+
+
+def test_duplicate_asset_label_written_to_all_duplicates(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.warns(UserWarning, match="'asset'"):
+        result, _ = run(
+            monkeypatch,
+            {("c1", FACT_A): [("2020-01-03", 7.0)]},
+            {"c1": "AAA"},
+            market_assets=["AAA", "BBB", "AAA"],
+        )
+    np.testing.assert_array_equal(
+        np.array(grid(result)), np.array([[NAN] * 3, [7.0, NAN, 7.0], [NAN] * 3, [NAN] * 3])
+    )
+
+
+def test_duplicates_on_both_axes_last_written_wins(monkeypatch: pytest.MonkeyPatch) -> None:
+    points = {("c1", FACT_A): [("2020-01-03", 7.0), ("2020-01-03", 9.0), ("2020-01-02", 1.0)]}
+    with pytest.warns(UserWarning) as record:
+        result, _ = run(
+            monkeypatch, points, {"c1": "AAA"}, times=DUP_TIMES, market_assets=["AAA", "BBB", "AAA"]
+        )
+    messages = [str(w.message) for w in record if "duplicate" in str(w.message)]
+    assert len(messages) == 2
+    np.testing.assert_array_equal(
+        np.array(grid(result)),
+        np.array([[1.0, NAN, 1.0], [9.0, NAN, 9.0], [9.0, NAN, 9.0], [NAN] * 3]),
+    )
 
 
 def test_unique_axes_emit_no_duplicate_warning(

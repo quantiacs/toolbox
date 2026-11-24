@@ -1,22 +1,27 @@
 import datetime as dt
 from collections.abc import Callable
-from typing import Any, TypeAlias
+from typing import TypeAlias
 
 import numpy as np
 import pytest
 import xarray as xr
 
 from qnt.data import secgov_fundamental as sf
+from qnt.data.secgov import SecFact
 from qnt.data.secgov_indicators import (
     IndicatorUtils,
     InstantIndicatorBuilder,
     PeriodIndicatorBuilder,
+    SeriesDict,
+    _build_cik_indicators,
+    load_indicator_dicts,
 )
 from qnt.tests.test_fundamental_indicator_logic import (
     DEP,
     FACT_X,
     dep,
     float_values,
+    patch_load_facts,
     sec_fact,
 )
 from qnt.tests.test_fundamental_synthetic_builders import facts as fact_cube
@@ -34,8 +39,6 @@ from qnt.tests.test_fundamental_synthetic_loop import (
     values,
 )
 
-SecFact: TypeAlias = dict[str, Any]
-SeriesDict: TypeAlias = dict[str, float | None]
 Items: TypeAlias = list[tuple[str, float | None]]
 
 YEAR = ["2020-01-01", "2020-12-31"]
@@ -140,6 +143,26 @@ def test_amortization_series_keys_are_in_reverse_order() -> None:
     assert items(series) == [("2022-02-20", 140.0), ("2021-02-20", 120.0), ("2020-02-20", 100.0)]
 
 
+def test_shared_period_series_keep_the_order_of_the_direct_builders() -> None:
+    builders = [
+        PeriodIndicatorBuilder("ltm", [FACT_X], True, "ltm"),
+        PeriodIndicatorBuilder("qf", [FACT_X], True, "qf"),
+    ]
+    result = _build_cik_indicators(builders, quarter_facts())
+    assert items(result["ltm"]) == [
+        (AFTER_QUARTERS, 0),
+        ("2021-05-07", 30.0),
+        ("2021-02-05", 15.0),
+    ]
+    assert items(result["qf"]) == [
+        ("2021-05-07", 16.0),
+        ("2021-02-05", 8.0),
+        ("2020-11-06", 4.0),
+        ("2020-08-07", 2.0),
+        ("2020-05-08", 1.0),
+    ]
+
+
 # Collision on exactly BORDER_MAX_GAP_DAYS
 
 
@@ -236,8 +259,6 @@ SINGLE_FACT_BUILDERS: list[tuple[Callable[[xr.DataArray], xr.DataArray], str]] =
     SINGLE_FACT_BUILDERS,
     ids=[fact_name for _, fact_name in SINGLE_FACT_BUILDERS],
 )
-
-
 def test_single_fact_builder_returns_its_own_fact(
     builder: Callable[[xr.DataArray], xr.DataArray], fact_name: str
 ) -> None:
@@ -275,3 +296,83 @@ def test_computed_facts_keep_market_shape_name_and_attrs_without_forward_fill(
     np.testing.assert_array_equal(result.asset.values, market.asset.values)
     assert_values(values(result), [NAN, 7.0, NAN, NAN])
     assert_values(values(result, "BBB"), [NAN] * 4)
+
+
+@pytest.mark.parametrize(
+    ("names", "builders"),
+    [(["ind"], identity_builder([])), (["no_such_indicator"], None)],
+    ids=["builder_without_facts", "unknown_indicator"],
+)
+def test_computed_facts_without_any_fact_name_raise_before_loading_facts(
+    monkeypatch: pytest.MonkeyPatch,
+    names: list[str],
+    builders: dict[str, sf.IndicatorSpec] | None,
+) -> None:
+    scenario = Scenario(points={}, cik_order=[], assets=[])
+    install(monkeypatch, scenario, [FACT_A])
+    with pytest.raises(ValueError, match="facts_names must not be empty"):
+        sf.get_computed_facts(make_market(TIMES, ASSETS), names, "ltm", builders)
+    assert scenario.load_facts_calls == []
+
+
+# Order of the fact names
+
+
+def test_computed_facts_are_ordered_by_first_appearance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    builders = {
+        "ind_a": identity_builder(["x:F01", "x:F02", "x:F03", "x:F04", "x:F01"])["ind"],
+        "ind_b": identity_builder(["x:F05", "x:F03", "x:F06", "x:F07"])["ind"],
+        "ind_c": identity_builder(["x:F08", "x:F02", "x:F09", "x:F10", "x:F11", "x:F12"])["ind"],
+    }
+    scenario = Scenario(points={}, cik_order=[], assets=[])
+    install(monkeypatch, scenario, [])
+    result = sf.get_computed_facts(
+        make_market(TIMES, ASSETS), ["ind_c", "missing", "ind_a", "ind_b"], "ltm", builders
+    )
+    expected = [
+        "x:F08",
+        "x:F02",
+        "x:F09",
+        "x:F10",
+        "x:F11",
+        "x:F12",
+        "x:F01",
+        "x:F03",
+        "x:F04",
+        "x:F05",
+        "x:F06",
+        "x:F07",
+    ]
+    assert list(result.field.values) == expected
+    assert len(scenario.load_facts_calls) == 1
+    _, facts, _ = scenario.load_facts_calls[0]
+    assert facts == expected
+
+
+def test_indicator_dicts_load_facts_in_order_of_first_appearance(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = patch_load_facts(monkeypatch, [("c1", [])])
+    builders = [
+        InstantIndicatorBuilder("a", ["x:F05", "x:F01", "x:F09", "x:F02", "x:F05"], True),
+        InstantIndicatorBuilder("b", ["x:F12", "x:F09", "x:F03", "x:F07"], True),
+        InstantIndicatorBuilder("c", ["x:F10", "x:F02", "x:F06", "x:F04", "x:F11", "x:F08"], True),
+    ]
+    list(load_indicator_dicts(["c1"], [], builders))
+    assert len(calls) == 1
+    assert calls[0].facts == [
+        "x:F05",
+        "x:F01",
+        "x:F09",
+        "x:F02",
+        "x:F12",
+        "x:F03",
+        "x:F07",
+        "x:F10",
+        "x:F06",
+        "x:F04",
+        "x:F11",
+        "x:F08",
+    ]

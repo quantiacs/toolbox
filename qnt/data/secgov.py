@@ -1,17 +1,57 @@
 from qnt.data.common import *
+import datetime
 import itertools
-from qnt.log import log_info, log_err
+import json
+import math
+import time
+from collections.abc import Generator, Sequence
+from typing import Literal, TypeAlias, TypedDict, cast, overload
+
+from qnt.data.common import (
+    DEFAULT_TAIL,
+    parse_date,
+    parse_tail,
+    request_with_retry,
+    track_event,
+)
+from qnt.log import log_info
+
+_JsonValue: TypeAlias = "bool | int | float | str | list[_JsonValue] | dict[str, _JsonValue] | None"
+JsonObject: TypeAlias = dict[str, _JsonValue]
+
+
+class _SecFactRequired(TypedDict):
+    cik: str
+    report_id: object
+    report_type: str
+    report_date: str
+    fact_name: str
+    period: str | list[str] | None
+    period_length: float | None
+    value: float | None
+
+
+class SecFact(_SecFactRequired, total=False):
+    segment: object
+
+
+def _parse_forms(js: str) -> list[JsonObject]:
+    return cast("list[JsonObject]", json.loads(js))
+
+
+def _parse_facts(js: str) -> list[SecFact]:
+    return cast("list[SecFact]", json.loads(js))
 
 
 def load_forms(
-        ciks: tp.Union[None, tp.List[str]] = None,
-        types: tp.Union[None, tp.List[str]] = None,
-        facts: tp.Union[None, tp.List[str]] = None,
-        skip_segment: bool = False,
-        min_date: tp.Union[str, datetime.date] = None,
-        max_date: tp.Union[str, datetime.date, None] = None,
-        tail: tp.Union[datetime.timedelta, float, int] = None
-) -> tp.Generator[dict, None, None]:
+    ciks: list[str] | None = None,
+    types: list[str] | None = None,
+    facts: list[str] | None = None,
+    skip_segment: bool = False,
+    min_date: str | datetime.date | None = None,
+    max_date: str | datetime.date | None = None,
+    tail: datetime.timedelta | float | None = None,
+) -> Generator[JsonObject]:
     """
     Load SEC Forms (Fundamental data)
     :param ciks: list of cik (you can get cik from asset id)
@@ -29,42 +69,77 @@ def load_forms(
     if min_date is not None:
         min_date = parse_date(min_date)
     else:
-        min_date = max_date - tail
+        if tail is None:
+            raise TypeError("tail must be specified when min_date is None")
+        # numbers are days; any other tail (pd.Timedelta, np.timedelta64) is subtracted as given
+        min_date = max_date - (parse_tail(tail) if isinstance(tail, (int, float)) else tail)
 
-    params = {
-        'ciks': list(set(ciks)) if ciks is not None else None,
-        'types':  list(set(types)) if types is not None else None,
-        'facts': list(set(facts)) if facts is not None else None,
-        'skip_segment': skip_segment,
-        'min_date': min_date.isoformat(),
-        'max_date': max_date.isoformat()
+    params: dict[str, object] = {
+        "ciks": list(set(ciks)) if ciks is not None else None,
+        "types": list(set(types)) if types is not None else None,
+        "facts": list(set(facts)) if facts is not None else None,
+        "skip_segment": skip_segment,
+        "min_date": min_date.isoformat(),
+        "max_date": max_date.isoformat(),
     }
     go = True
+    offset = 0
     while go:
         params_js = json.dumps(params)
         raw = request_with_retry("sec.gov/forms", params_js.encode())
         js = raw.decode()
-        forms = json.loads(js)
-        for f in forms:
-            yield f
+        forms = _parse_forms(js)
+        yield from forms
         go = len(forms) > 0
-        params['offset'] = params.get('offset', 0) + len(forms)
+        offset += len(forms)
+        params["offset"] = offset
+
+
+@overload
+def load_facts(
+    ciks: Sequence[str | None],
+    facts: list[str],
+    types: list[str] | None = None,
+    skip_segment: bool = False,
+    period: str | None = None,
+    columns: list[str] | None = None,
+    min_date: str | datetime.date | None = None,
+    max_date: str | datetime.date | None = None,
+    tail: datetime.timedelta | float = DEFAULT_TAIL,
+    group_by_cik: Literal[False] = False,
+) -> Generator[SecFact]: ...
+
+
+@overload
+def load_facts(
+    ciks: Sequence[str | None],
+    facts: list[str],
+    types: list[str] | None = None,
+    skip_segment: bool = False,
+    period: str | None = None,
+    columns: list[str] | None = None,
+    min_date: str | datetime.date | None = None,
+    max_date: str | datetime.date | None = None,
+    tail: datetime.timedelta | float = DEFAULT_TAIL,
+    *,
+    group_by_cik: Literal[True],
+) -> Generator[tuple[str, list[SecFact]]]: ...
 
 
 def load_facts(
-        ciks: tp.List[str],
-        facts: tp.List[str],
-        types: tp.Union[None, tp.List[str]] = None,
-        skip_segment: bool = False,
-        period: tp.Union[str, None] = None, # 'A', 'S', 'Q'
-        columns: tp.Union[tp.List[str], None] = None,
-        min_date: tp.Union[str, datetime.date, None] = None,
-        max_date: tp.Union[str, datetime.date, None] = None,
-        tail: tp.Union[datetime.timedelta, float, int] = DEFAULT_TAIL,
-        group_by_cik: bool = False
-) -> tp.Generator[dict, None, None]:
+    ciks: Sequence[str | None],
+    facts: list[str],
+    types: list[str] | None = None,
+    skip_segment: bool = False,
+    period: str | None = None,  # 'A', 'S', 'Q'
+    columns: list[str] | None = None,
+    min_date: str | datetime.date | None = None,
+    max_date: str | datetime.date | None = None,
+    tail: datetime.timedelta | float = DEFAULT_TAIL,
+    group_by_cik: bool = False,
+) -> Generator[SecFact | tuple[str, list[SecFact]]]:
     """
-    Load SEC Forms (Fundamental data)
+    Load SEC facts (Fundamental data)
     :param ciks: list of cik (you can get cik from asset id)
     :param types: list of form types: ['10-K', '10-Q', '10-K/A', '10-Q/A']
     :param facts: list of facts for extraction, for example: ['us-gaap:Goodwill']
@@ -79,45 +154,43 @@ def load_facts(
     track_event("DATA_SECGOV_FACTS")
     max_date = parse_date(max_date)
 
-    if min_date is not None:
-        min_date = parse_date(min_date)
-    else:
-        min_date = max_date - parse_tail(tail)
+    min_date = parse_date(min_date) if min_date is not None else max_date - parse_tail(tail)
 
-    params = {
-        'ciks': list(set(ciks)),
-        'types': list(set(types)) if types is not None else None,
-        'facts': list(set(facts)),
-        'skip_segment': skip_segment,
-        'columns': list(set(columns)) if columns is not None else None,
-        'period': period,
-        'min_date': min_date.isoformat(),
-        'max_date': max_date.isoformat()
+    params: dict[str, object] = {
+        "ciks": [],
+        "types": list(set(types)) if types is not None else None,
+        "facts": list(set(facts)),
+        "skip_segment": skip_segment,
+        "columns": list(set(columns)) if columns is not None else None,
+        "period": period,
+        "min_date": min_date.isoformat(),
+        "max_date": max_date.isoformat(),
     }
 
-    max_batch_size = min(50, SECGOV_BATCH_SIZE//len(facts))
+    max_batch_size = min(50, SECGOV_BATCH_SIZE // len(facts))
     log_info("load secgov facts...")
     t = time.time()
-    for offset in range(0,len(ciks), max_batch_size):
-        batch_ciks = []
-        if offset + max_batch_size > len(ciks):
-            batch_ciks = ciks[offset:]
-        else:
-            batch_ciks = ciks[offset:(offset+max_batch_size)]
-        params['ciks'] = batch_ciks
+    for offset in range(0, len(ciks), max_batch_size):
+        params["ciks"] = ciks[offset : offset + max_batch_size]
         params_js = json.dumps(params)
         raw = request_with_retry("sec.gov/facts", params_js.encode())
         js = raw.decode()
-        facts = json.loads(js)
+        loaded_facts = _parse_facts(js)
         if group_by_cik:
-            facts = sorted(facts, key=lambda k: k['cik'])
-            groups = itertools.groupby(facts, key=lambda f:f['cik'])
+            loaded_facts = sorted(loaded_facts, key=lambda k: k["cik"])
+            groups = itertools.groupby(loaded_facts, key=lambda f: f["cik"])
             for g in groups:
                 yield (g[0], list(g[1]))
         else:
-            for f in facts:
-                yield f
-        log_info("fetched chunk", (offset // max_batch_size + 1), '/', math.ceil(len(ciks) / max_batch_size), math.ceil(time.time() - t), 's')
+            yield from loaded_facts
+        log_info(
+            "fetched chunk",
+            (offset // max_batch_size + 1),
+            "/",
+            math.ceil(len(ciks) / max_batch_size),
+            math.ceil(time.time() - t),
+            "s",
+        )
 
     log_info("facts loaded.")
 

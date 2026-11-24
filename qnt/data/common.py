@@ -124,7 +124,7 @@ def parse_date(dt: tp.Union[None, str, datetime.datetime, datetime.date], limit:
     return res
 
 
-def parse_tail(tail: tp.Union[datetime.timedelta, int]) -> datetime.timedelta:
+def parse_tail(tail: tp.Union[datetime.timedelta, int, float]) -> datetime.timedelta:
     return tail if type(tail) == datetime.timedelta else datetime.timedelta(days=int(tail))
 
 

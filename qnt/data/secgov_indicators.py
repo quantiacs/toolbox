@@ -1,111 +1,191 @@
 from qnt.data.common import *
-from qnt.data.secgov import load_facts
-import itertools
-import pandas as pd
 import datetime as dt
-from qnt.log import log_info, log_err
+import itertools
+import math
+from collections import deque
+from collections.abc import Callable, Collection, Generator, Iterable, Sequence
+from dataclasses import dataclass
+from typing import Any, ClassVar, TypeAlias, TypedDict
+
+import numpy as np
+import pandas as pd
+import xarray as xr
+
+from qnt.data.common import DEFAULT_TAIL, deprecated_wrap, parse_tail
+from qnt.data.secgov import SecFact, load_facts
 
 
-def load_indicators(
-        assets,
-        time_coord,
-        standard_indicators=None,
-        builders=None,
-        start_date_offset=datetime.timedelta(days=365 * 2),
-        fill_strategy=lambda xarr: xarr.ffill('time')
-):
-    cik2id = dict((a['cik'], a['id']) for a in assets if a.get('cik') is not None)
-    min_date = pd.Timestamp(time_coord.min().values).to_pydatetime().date() - parse_tail(start_date_offset)
-    max_date = pd.Timestamp(time_coord.max().values).to_pydatetime().date()
-    indicator_dicts = load_indicator_dicts(list(cik2id.keys()), standard_indicators, builders, min_date, max_date)
-
-    dfs = []
-
-    for (cik, inds) in indicator_dicts:
-        series = [pd.Series(v if len(v) > 0 else {min_date.isoformat(): np.nan}, dtype=np.float64, name=k)
-                  for (k, v) in inds.items()]
-        df = pd.concat(series, axis=1)
-        df.index = df.index.astype(dtype=time_coord.dtype, copy=False)
-        df = df.unstack().to_xarray().rename({'level_0': 'field', 'level_1': 'time'})
-        df.name = cik2id[cik]
-        dfs.append(df)
-
-    if len(dfs) is 0:
-        return None  # TODO
-
-    idc_arr = xr.concat(dfs, pd.Index([d.name for d in dfs], name='asset'))
-
-    idc_arr = xr.align(idc_arr, time_coord, join='outer')[0]
-    idc_arr = idc_arr.sel(time=np.sort(idc_arr.time.values))
-    idc_arr = fill_strategy(idc_arr)
-    idc_arr = idc_arr.sel(time=time_coord)
-
-    idc_arr.name = "secgov_indicators"
-    idc_arr = idc_arr.transpose('time', 'field', 'asset')
-
-    return idc_arr
+class _AssetInfoRequired(TypedDict):
+    id: str
+    symbol: str
 
 
-secgov_load_indicators = deprecated_wrap(load_indicators)
+class AssetInfo(_AssetInfoRequired, total=False):
+    exchange: str
+    cik: str | None
+    last_point: object
 
 
-def load_indicator_dicts(ciks, standard_indicators=None, builders=None, min_date=None, max_date=None,
-                         tail=DEFAULT_TAIL):
-    builders = list(builders or [])
-
-    if standard_indicators is None:
-        builders.extend(standard_indicator_builders)
-    else:
-        builders.extend(filter(lambda si: si.alias in standard_indicators, standard_indicator_builders))
-
-    fact_names = list(set(fact for builder in builders for fact in builder.facts))
-
-    for group in load_facts(ciks, fact_names, min_date=min_date, max_date=max_date, skip_segment=True, tail=tail,
-                            columns=['cik', 'report_id', 'report_type', 'report_date', 'fact_name', 'period',
-                                     'period_length'],
-                            group_by_cik=True):
-        cik, facts_for_cik = group
-        indicators = {builder.alias: builder.build_series_dict(
-            [fact for fact in facts_for_cik if fact['fact_name'] in builder.facts])
-            for builder in builders}
-
-        yield (cik, indicators)
+# The strategies return [value, date] lists, as the old code did (callers may index and assign
+# them); a two-item list of mixed types has no exact type. Input points may also be tuples.
+Point: TypeAlias = tuple[float | None, dt.datetime] | list[Any]
+QuarterPoint: TypeAlias = tuple[float | None, str] | list[Any]
+SeriesDict: TypeAlias = dict[str, float | None]
+PeriodKey: TypeAlias = tuple[object, ...]
+PeriodStrategy: TypeAlias = Callable[[list[QuarterPoint], SeriesDict], list[Point]]
+InstantStrategy: TypeAlias = Callable[[list[Point]], list[Point]]
+CustomLtmStrategy: TypeAlias = Callable[[str, Iterable[SecFact]], SeriesDict]
 
 
-secgov_load_indicator_dicts = deprecated_wrap(load_indicator_dicts)
+def _parse_day(text: str) -> dt.datetime:
+    """ISO date (also with time); falls back to the old strptime form, which allows "2020-2-5"."""
+    try:
+        day = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return dt.datetime.strptime(text, "%Y-%m-%d")
+    if text[4] != "-":  # "20200205": fromisoformat reads it since 3.11, the old strptime did not
+        return dt.datetime.strptime(text, "%Y-%m-%d")
+    return day
+
+
+def _period(fact: SecFact) -> str | list[str]:
+    period = fact["period"]
+    if period is None:
+        raise TypeError("The period of the fact is missing.")
+    return period
+
+
+def _period_key(fact: SecFact) -> list[str]:
+    period = _period(fact)
+    return period if isinstance(period, list) else [period]
+
+
+_DEFAULT_START_DATE_OFFSET = dt.timedelta(days=365 * 2)
+_OLD_PERIOD_DAYS = 370 * 2
+_QUARTERS_PER_YEAR = 4
+_QUARTER_DAYS = (75, 120)
+_YEAR_DAYS = (340, 380)
+_YEAR_GAP_DAYS = 360
+_YEAR_END_QUARTER_TOLERANCE = dt.timedelta(days=5)
+_QF_REPORT_TYPES = ("10-Q", "10-Q/A", "10-K", "10-K/A")
+_YEAR_REPORT_TYPES = ("10-K", "10-K/A", "8-K")
+_QUARTER_REPORT_TYPES = ("10-Q", "10-Q/A")
+_AMORTIZATION_REPORT_TYPES = (*_YEAR_REPORT_TYPES, *_QUARTER_REPORT_TYPES)
+_AMORTIZATION_HALF_YEAR_DAYS = (150, 210)
+_AMORTIZATION_THREE_QUARTER_DAYS = (240, 310)
+_HISTORY_QUARTER_DAYS = (80, 120)
+_HISTORY_HALF_YEAR_DAYS = (150, 200)
+_HISTORY_THREE_QUARTER_DAYS = (250, 290)
+
+
+def _report_date_group_key(fact: SecFact) -> str:
+    return fact["report_date"]
+
+
+def _period_second_item(fact: SecFact) -> str:
+    return _period(fact)[1]
+
+
+def _ltm_series(points: list[Point]) -> SeriesDict:
+    return {item[1].date().isoformat(): item[0] for item in reversed(points)}
+
+
+def _quarter_series(quarters: list[QuarterPoint]) -> SeriesDict:
+    return {q[1]: q[0] for q in reversed(quarters)}
+
+
+def _within(length: float, bounds: tuple[int, int]) -> bool:
+    return bounds[0] < length < bounds[1]
+
+
+def _is_reported(fact: SecFact, report_types: Collection[str], bounds: tuple[int, int]) -> bool:
+    length = fact["period_length"]
+    return (
+        fact["value"] is not None
+        and length is not None
+        and fact["report_type"] in report_types
+        and _within(length, bounds)
+    )
+
+
+def _is_non_year_fact(fact: SecFact) -> bool:
+    length = fact["period_length"]
+    return fact["value"] is not None and length is not None and not _within(length, _YEAR_DAYS)
+
+
+def _ends_at_year_end(quarter_fact: SecFact, year_fact: SecFact) -> bool:
+    last_q_date = _parse_day(_period(quarter_fact)[1])
+    last_k_date = _parse_day(_period(year_fact)[1])
+    return (
+        (last_k_date - _YEAR_END_QUARTER_TOLERANCE)
+        <= last_q_date
+        <= (last_k_date + _YEAR_END_QUARTER_TOLERANCE)
+    )
+
+
+def _annualize_quarters(quarters: list[QuarterPoint]) -> list[Point]:
+    annualized_data: list[Point] = []
+    window: deque[float | None] = deque(maxlen=_QUARTERS_PER_YEAR)
+    previous_date: dt.datetime | None = None
+
+    for quarter_value, date_str in sorted(quarters, key=lambda x: x[1]):
+        report_date = _parse_day(date_str)
+        if (
+            previous_date is not None
+            and (report_date - previous_date).days > IndicatorUtils.BORDER_QUARTER_DAYS
+        ):
+            window.clear()
+        previous_date = report_date
+
+        window.append(quarter_value)
+        if len(window) == _QUARTERS_PER_YEAR:
+            total_for_quarter = 0.0
+            for window_value in window:
+                if window_value is not None and not math.isnan(window_value):
+                    total_for_quarter += window_value
+            annualized_data.append([np.float64(total_for_quarter), report_date])
+
+    return annualized_data
+
+
+def _ffill_time(xarr: xr.DataArray) -> xr.DataArray:
+    return xarr.ffill("time")
 
 
 class IndicatorUtils:
-    BORDER_MAX_GAP_DAYS = 380
-    BORDER_QUARTER_DAYS = 120
+    BORDER_MAX_GAP_DAYS: ClassVar[int] = 380
+    BORDER_QUARTER_DAYS: ClassVar[int] = 120
 
     @staticmethod
-    def _key_for_fact(fact):
-        period = fact.get('period', '')
+    def _key_for_fact(fact: SecFact) -> str:
+        period = fact.get("period", "")
         period_str = " ".join(period) if isinstance(period, list) else period
         return f"{period_str} {fact['report_type']} {fact['period_length']}"
 
     @staticmethod
-    def _accumulate_by_key(facts_in_report):
-        accumulated_dict = {}
+    def _accumulate_by_key(facts_in_report: list[SecFact]) -> list[SecFact]:
+        accumulated_dict: dict[str, SecFact] = {}
+        totals: dict[str, float] = {}
         for fact in facts_in_report:
-            if fact.get('value', 0) is None:
+            value = fact.get("value", 0)
+            if value is None:
                 continue
             key = IndicatorUtils._key_for_fact(fact)
             if key in accumulated_dict:
-                existing_value = accumulated_dict[key].get('value', 0)
-                accumulated_dict[key]['value'] = existing_value + fact.get('value', 0)
+                totals[key] = totals[key] + value
+                accumulated_dict[key]["value"] = totals[key]
             else:
                 accumulated_dict[key] = fact
+                totals[key] = value
         return list(accumulated_dict.values())
 
     @staticmethod
-    def get_restored_by_segment(facts_in_report):
-        no_segment_fact = [fact for fact in facts_in_report if fact.get('segment') is None]
-        return no_segment_fact if no_segment_fact else IndicatorUtils._accumulate_by_key(facts_in_report)
+    def get_restored_by_segment(facts_in_report: list[SecFact]) -> list[SecFact]:
+        no_segment_fact = [fact for fact in facts_in_report if fact.get("segment") is None]
+        return no_segment_fact or IndicatorUtils._accumulate_by_key(facts_in_report)
 
     @staticmethod
-    def _fill_series_gaps(series, max_gap_days):
+    def _fill_series_gaps(series: list[Point], max_gap_days: int) -> list[Point]:
         if not series:
             return []
 
@@ -127,417 +207,686 @@ class IndicatorUtils:
         return filled_series
 
     @staticmethod
-    def build_series_fill_gaps(fact_series_dict):
-        return sorted(IndicatorUtils._fill_series_gaps(fact_series_dict, IndicatorUtils.BORDER_MAX_GAP_DAYS),
-                      key=lambda x: x[1])
+    def build_series_fill_gaps(fact_series_dict: list[Point]) -> list[Point]:
+        return IndicatorUtils._fill_series_gaps(
+            fact_series_dict, IndicatorUtils.BORDER_MAX_GAP_DAYS
+        )
 
     @staticmethod
-    def _merge_series(annuals, quarters):
+    def _merge_series(annuals: SeriesDict, quarters: list[Point]) -> list[Point]:
         merged = quarters.copy()
         quarter_dates = {q[1] for q in quarters}
         for date_str, val in annuals.items():
-            date_obj = dt.datetime.strptime(date_str, '%Y-%m-%d')
+            date_obj = _parse_day(date_str)
             if date_obj not in quarter_dates:
                 merged.append([val, date_obj])
         return merged
 
     @staticmethod
-    def build_ltm_with_remove_gaps(quarter_all, annual_all):
-        def _annualize_quarters(quarter_all):
-            quarter_all = sorted(quarter_all, key=lambda x: x[1])
-            annualized_data, values_for_annual, dates_for_annual = [], [], []
-
-            for quarter_value, date_str in quarter_all:
-                report_date = dt.datetime.strptime(date_str, '%Y-%m-%d')
-                if dates_for_annual and (
-                        report_date - dt.datetime.strptime(dates_for_annual[-1],
-                                                           '%Y-%m-%d')).days > IndicatorUtils.BORDER_QUARTER_DAYS:
-                    values_for_annual, dates_for_annual = [], []
-
-                values_for_annual.append(quarter_value)
-                dates_for_annual.append(date_str)
-
-                if len(dates_for_annual) == 4:
-                    total_for_quarter = np.nansum(values_for_annual)
-                    annualized_data.append([total_for_quarter, report_date])
-                    values_for_annual.pop(0)
-                    dates_for_annual.pop(0)
-
-            return annualized_data
-
+    def build_ltm_with_remove_gaps(
+        quarter_all: list[QuarterPoint], annual_all: SeriesDict
+    ) -> list[Point]:
         annualized_data = _annualize_quarters(quarter_all)
         merged_data = IndicatorUtils._merge_series(annual_all, annualized_data)
-        return sorted(IndicatorUtils._fill_series_gaps(merged_data, IndicatorUtils.BORDER_MAX_GAP_DAYS),
-                      key=lambda x: x[1])
+        return IndicatorUtils._fill_series_gaps(merged_data, IndicatorUtils.BORDER_MAX_GAP_DAYS)
 
     @staticmethod
-    def get_filtered(all_facts, facts_names, count_days_for_remove_old_period=370 * 2):
-        matching_facts = [fact for fact in all_facts if fact['fact_name'] in facts_names]
-        valid_facts = []
+    def get_filtered(
+        all_facts: Iterable[SecFact],
+        facts_names: Collection[str],
+        count_days_for_remove_old_period: int = _OLD_PERIOD_DAYS,
+    ) -> list[SecFact]:
+        matching_facts = [fact for fact in all_facts if fact["fact_name"] in facts_names]
+        valid_facts: list[SecFact] = []
         for fact in matching_facts:
-            report_date = fact.get('report_date')
-            period = fact.get('period')
+            period = fact.get("period")
 
             if not isinstance(period, (str, list)):
                 continue
 
+            report_date = fact["report_date"]
             period_end = period if isinstance(period, str) else period[1]
-            report_date_time = dt.datetime.strptime(report_date, '%Y-%m-%d')
-            period_end_time = dt.datetime.strptime(period_end, '%Y-%m-%d')
+            report_date_time = _parse_day(report_date)
+            period_end_time = _parse_day(period_end)
 
             if (report_date_time - period_end_time).days < count_days_for_remove_old_period:
                 valid_facts.append(fact)
         return valid_facts
 
     @staticmethod
-    def get_ltm_amortization(fact_name, all_facts):
-        use_report_date = True
+    def get_ltm_amortization(fact_name: str, all_facts: Iterable[SecFact]) -> SeriesDict:
+        facts = IndicatorUtils.get_filtered(all_facts, [fact_name])
+        groups = itertools.groupby(facts, lambda f: f["report_date"])
 
-        def is_valid_fact(fact):
-            return fact['value'] is not None and fact['period_length'] is not None
+        result: list[tuple[float | None, str]] = []
+        last_year_value: float | None = None
 
-        def check_fact_type_and_period(fact, report_types, period_range):
-            return is_valid_fact(fact) and fact['report_type'] in report_types and period_range[0] < fact[
-                'period_length'] < period_range[1]
+        for g in groups:
+            facts_in_report = list(g[1])
+            filtered_facts_in_report = IndicatorUtils.get_restored_by_segment(facts_in_report)
 
-        def get_ltm_amortization(fact_name):
-            # Validation checks
-            is_correct_year = lambda fact: check_fact_type_and_period(fact, ['10-K', '10-K/A', '8-K'], (340, 380))
-            is_correct_first_quarter = lambda fact: check_fact_type_and_period(fact, ['10-Q', '10-Q/A'], (75, 120))
-            is_correct_half_year = lambda fact: check_fact_type_and_period(fact, ['10-Q', '10-Q/A'], (150, 210))
-            is_correct_three_quarter = lambda fact: check_fact_type_and_period(fact, ['10-Q', '10-Q/A'], (240, 310))
+            report_date = _parse_day(g[0]).date().isoformat()
+            facts_in_report_sorted = sorted(filtered_facts_in_report, key=_period_key)
 
-            get_correct_only_quarter_facts = lambda facts: [fact for fact in facts if is_valid_fact(fact) and not (
-                    340 < fact['period_length'] < 380)]
+            current = facts_in_report_sorted[-1]
 
-            facts = IndicatorUtils.get_filtered(all_facts, [fact_name], count_days_for_remove_old_period=370 * 2)
-            group_key = lambda f: f['report_date'] if use_report_date else f['period'][1]
-            groups = itertools.groupby(facts, group_key)
+            if current["report_type"] not in _AMORTIZATION_REPORT_TYPES:
+                continue
 
-            result = []
-            last_year_value = None
+            if _is_reported(current, _YEAR_REPORT_TYPES, _YEAR_DAYS):
+                last_year_value = current["value"]
+                result.append((last_year_value, report_date))
+                continue
 
-            for g in groups:
-                facts_in_report = list(g[1])
-                filtered_facts_in_report = IndicatorUtils.get_restored_by_segment(facts_in_report)
+            if last_year_value is None:
+                continue
 
-                report_date = dt.datetime.strptime(g[0], '%Y-%m-%d').date().isoformat()
-                facts_in_report_sorted = sorted(filtered_facts_in_report, key=lambda f: f['period'])
+            quarter_facts = [fact for fact in facts_in_report_sorted if _is_non_year_fact(fact)]
+            if not quarter_facts:
+                continue
 
-                current = facts_in_report_sorted[-1]
+            if len(quarter_facts) == 1:
+                last_year_value = 0
+                result.append((current["value"], report_date))
+                continue
 
-                # Processing logic
-                if current['report_type'] not in ['10-K', '10-K/A', '8-K', '10-Q', '10-Q/A']:
-                    continue
+            previous = quarter_facts[-2]
+            current_value = current["value"]
+            previous_value = previous["value"]
 
-                if is_correct_year(current):
-                    last_year_value = current['value']
-                    result.append([last_year_value, report_date])
-                    continue
+            if (
+                current_value is not None
+                and previous_value is not None
+                and any(
+                    _is_reported(current, _QUARTER_REPORT_TYPES, bounds)
+                    and _is_reported(previous, _QUARTER_REPORT_TYPES, bounds)
+                    for bounds in (
+                        _QUARTER_DAYS,
+                        _AMORTIZATION_HALF_YEAR_DAYS,
+                        _AMORTIZATION_THREE_QUARTER_DAYS,
+                    )
+                )
+            ):
+                dif = last_year_value + current_value - previous_value
+                result.append((dif, report_date))
+                continue
 
-                if last_year_value is None:
-                    continue
+            result.append((np.nan, report_date))
 
-                quarter_facts = get_correct_only_quarter_facts(facts_in_report_sorted)
-                if not quarter_facts:
-                    continue
-
-                is_one_q_report = len(quarter_facts) == 1
-                if is_one_q_report:
-                    last_year_value = 0
-                    result.append([current['value'], report_date])
-                    continue
-
-                previous = quarter_facts[-2]
-
-                if any([is_correct_first_quarter(current) and is_correct_first_quarter(previous),
-                        is_correct_half_year(current) and is_correct_half_year(previous),
-                        is_correct_three_quarter(current) and is_correct_three_quarter(previous)]):
-                    dif = last_year_value + current['value'] - previous['value']
-                    result.append([dif, report_date])
-                    continue
-
-                result.append([np.nan, report_date])
-
-            return dict((item[1], item[0]) for item in reversed(result))
-
-        ltm = get_ltm_amortization(fact_name)
-
-        return ltm
+        return {item[1]: item[0] for item in reversed(result)}
 
 
 class IndicatorBuilder:
-    def __init__(self, alias, facts, use_report_date):
-        self.facts = facts
-        self.alias = alias
-        self.use_report_date = use_report_date
+    def __init__(self, alias: str, facts: list[str], use_report_date: bool) -> None:
+        self.facts: list[str] = facts
+        self.alias: str = alias
+        self.use_report_date: bool = use_report_date
+        self.sort_key: Callable[[SecFact], PeriodKey]
+        self.group_key: Callable[[SecFact], str]
 
         if self.use_report_date:
-            self.sort_key = lambda f: (
-                f['report_date'], f['period'], f['report_id'], -self.facts.index(f['fact_name']))
-            self.group_key = lambda f: f['report_date']
+            self.sort_key = self._report_sort_key
+            self.group_key = _report_date_group_key
         else:
-            self.sort_key = lambda f: (
-                f['period'], f['report_date'], f['report_id'], -self.facts.index(f['fact_name']))
-            self.group_key = lambda f: f['period'][1]
+            self.sort_key = self._period_sort_key
+            self.group_key = _period_second_item
 
-    def build_series_dict(self, fact_data):
+    def _report_sort_key(self, fact: SecFact) -> PeriodKey:
+        return (
+            fact["report_date"],
+            _period_key(fact),
+            fact["report_id"],
+            -self.facts.index(fact["fact_name"]),
+        )
+
+    def _period_sort_key(self, fact: SecFact) -> PeriodKey:
+        return (
+            _period_key(fact),
+            fact["report_date"],
+            fact["report_id"],
+            -self.facts.index(fact["fact_name"]),
+        )
+
+    def build_series_dict(self, fact_data: list[SecFact]) -> SeriesDict:
         raise NotImplementedError("Method must be implemented in child class.")
 
 
 class InstantIndicatorBuilder(IndicatorBuilder):
-    def __init__(self, alias, facts, use_report_date, build_strategy=None):
+    def __init__(
+        self,
+        alias: str,
+        facts: list[str],
+        use_report_date: bool,
+        build_strategy: InstantStrategy | None = None,
+    ) -> None:
         super().__init__(alias, facts, use_report_date)
-        self.build = build_strategy or IndicatorUtils.build_series_fill_gaps
+        self.build: InstantStrategy = build_strategy or IndicatorUtils.build_series_fill_gaps
 
-    def build_series_dict(self, fact_data):
+    def build_series_dict(self, fact_data: list[SecFact]) -> SeriesDict:
         if not fact_data:
             return {}
 
         fact_data.sort(key=self.sort_key, reverse=True)
         groups = itertools.groupby(fact_data, self.group_key)
-        series_ = [
-            (f[0]['value'], dt.datetime.strptime(g[0], '%Y-%m-%d'))
-            for g in groups
-            for f in [IndicatorUtils.get_restored_by_segment(list(g[1]))]
-        ]
+        series_: list[Point] = []
+        for report_key, group in groups:
+            restored = IndicatorUtils.get_restored_by_segment(list(group))
+            series_.append((restored[0]["value"], _parse_day(report_key)))
 
         restore = self.build(series_)
-        return {g[1].strftime('%Y-%m-%d'): g[0] for g in restore}
+        return {g[1].strftime("%Y-%m-%d"): g[0] for g in restore}
 
 
 class PeriodIndicatorBuilder(IndicatorBuilder):
-    PERIOD_LENGTHS = {
-        'qf': (80, 100),
-        'saf': (170, 190),
-        'af': (355, 375)
+    PERIOD_LENGTHS: ClassVar[dict[str, tuple[int, int]]] = {
+        "qf": (80, 100),
+        "saf": (170, 190),
+        "af": (355, 375),
     }
 
-    def __init__(self, alias, facts, use_report_date, periods, build_ltm_strategy=None):
+    def __init__(
+        self,
+        alias: str,
+        facts: list[str],
+        use_report_date: bool,
+        periods: str,
+        build_ltm_strategy: PeriodStrategy | None = None,
+    ) -> None:
         super().__init__(alias, facts, use_report_date)
-        self.periods = periods
-        self.build_ltm = build_ltm_strategy or IndicatorUtils.build_ltm_with_remove_gaps
+        self.periods: str = periods
+        self.build_ltm: PeriodStrategy = (
+            build_ltm_strategy or IndicatorUtils.build_ltm_with_remove_gaps
+        )
 
-    def build_series_dict(self, fact_data):
+    def build_series_dict(self, fact_data: list[SecFact]) -> SeriesDict:
         fact_data.sort(key=self.sort_key, reverse=True)
 
-        if self.periods == 'ltm':
+        if self.periods == "ltm":
             return self._process_ltm_data(fact_data)
-        elif self.periods == 'qf':
+        if self.periods == "qf":
             return self._get_quarters_dict(fact_data)
-        elif self.periods == 'af':
+        if self.periods == "af":
             return self._get_annual_dict(fact_data)
+        raise ValueError(f"Unsupported periods value: {self.periods}")
 
-    def _process_ltm_data(self, fact_data):
+    def _process_ltm_data(self, fact_data: list[SecFact]) -> SeriesDict:
         quarter_data = self._build_series_qf(fact_data)
         annual_data = self._get_annual_dict(fact_data)
         result = self.build_ltm(quarter_data, annual_data)
-        return {item[1].date().isoformat(): item[0] for item in reversed(result)}
+        return _ltm_series(result)
 
-    def _get_annual_dict(self, fact_data):
-        annual = [f for f in fact_data if f['period_length'] is not None and 340 < f['period_length'] < 380]
+    def build_quarter_points(self, fact_data: list[SecFact]) -> list[QuarterPoint]:
+        return self._build_series_qf(fact_data)
+
+    def build_annual_dict(self, fact_data: list[SecFact]) -> SeriesDict:
+        return self._get_annual_dict(fact_data)
+
+    def _get_annual_dict(self, fact_data: list[SecFact]) -> SeriesDict:
+        annual = [
+            f
+            for f in fact_data
+            if f["period_length"] is not None and _within(f["period_length"], _YEAR_DAYS)
+        ]
         groups = itertools.groupby(annual, self.group_key)
-        return {g[0]: next(g[1])['value'] for g in groups}
+        return {g[0]: next(g[1])["value"] for g in groups}
 
-    def _get_quarters_dict(self, fact_data):
+    def _get_quarters_dict(self, fact_data: list[SecFact]) -> SeriesDict:
         q_values = self._build_series_qf(fact_data)
-        return {q[1]: q[0] for q in reversed(q_values)}
+        return _quarter_series(q_values)
 
-    def _build_series_qf(self, fact_data):
-        def is_valid_fact(f):
-            return f['value'] is not None and f['period_length'] is not None and f['report_type'] in ['10-Q', '10-Q/A',
-                                                                                                      '10-K', '10-K/A']
-
-        def get_recovered_q_value(all_facts, first_k_date, k_fact_value):
-            previous_3q = previous_3_quarters(all_facts, first_k_date, k_fact_value)
-            return k_fact_value - previous_3q
-
+    def _build_series_qf(self, fact_data: list[SecFact]) -> list[QuarterPoint]:
         reports_all = sorted(fact_data, key=self.sort_key)
-        q_value_date_all = []
-        all_facts_for_recovered_q_values = []
-        groups = itertools.groupby(reports_all, self.group_key)
+        points: list[QuarterPoint] = []
+        history_entries: list[tuple[str | list[str], float]] = []
+        history = _QuarterHistory(history_entries)
 
-        for report_date, group in groups:
-            q_indices = []
-            k_indices = []
+        for report_date, group in itertools.groupby(reports_all, self.group_key):
+            quarters: list[tuple[SecFact, float]] = []
+            years: list[tuple[SecFact, float]] = []
 
-            facts_in_report = list(group)
-            filtered_facts_in_report = IndicatorUtils.get_restored_by_segment(facts_in_report)
-
-            for i, f in enumerate(filtered_facts_in_report):
-                if f['value'] is not None:
-                    all_facts_for_recovered_q_values.append([f['period'], f['value']])
-                if is_valid_fact(f):
-                    if 75 < f['period_length'] < 120:
-                        q_indices.append(i)
-                    elif 340 < f['period_length'] < 380:
-                        k_indices.append(i)
-
-            is_Q_report_exist = bool(q_indices)
-            is_K_report_exist = bool(k_indices)
-
-            if is_Q_report_exist and not is_K_report_exist:
-                q_value_date_all.append([filtered_facts_in_report[q_indices[-1]]['value'], report_date])
-                continue
-
-            if is_K_report_exist:
-                first_k_date = dt.datetime.strptime(filtered_facts_in_report[k_indices[-1]]['period'][0], '%Y-%m-%d')
-                k_value = filtered_facts_in_report[k_indices[-1]]['value']
-
-                if k_value is None:
-                    q_value_date_all.append([np.nan, report_date])
+            for fact in IndicatorUtils.get_restored_by_segment(list(group)):
+                value = fact["value"]
+                length = fact["period_length"]
+                if value is None:
                     continue
-
-                if not q_value_date_all:
-                    q_value_date_all.append([k_value / 4, report_date])
+                history_entries.append((_period(fact), value))
+                if length is None or fact["report_type"] not in _QF_REPORT_TYPES:
                     continue
+                if _within(length, _QUARTER_DAYS):
+                    quarters.append((fact, value))
+                elif _within(length, _YEAR_DAYS):
+                    years.append((fact, value))
 
-                if not is_Q_report_exist or (is_Q_report_exist and is_K_report_exist):
-                    previous_report_date = dt.datetime.strptime(q_value_date_all[-1][1], '%Y-%m-%d')
-                    days_diff = (dt.datetime.strptime(report_date, '%Y-%m-%d') - previous_report_date).days
-                    is_one_year_gap_in_reports = days_diff > 360
-
-                    if is_one_year_gap_in_reports or not is_Q_report_exist:
-                        recovered_q_value = get_recovered_q_value(all_facts_for_recovered_q_values, first_k_date,
-                                                                  k_value)
+            point_value: float
+            if years:
+                year_fact, year_value = years[-1]
+                first_k_date = _parse_day(_period(year_fact)[0])
+                if not points:
+                    point_value = year_value / _QUARTERS_PER_YEAR
+                else:
+                    previous_report_date = _parse_day(points[-1][1])
+                    days_diff = (_parse_day(report_date) - previous_report_date).days
+                    if (
+                        quarters
+                        and days_diff <= _YEAR_GAP_DAYS
+                        and _ends_at_year_end(quarters[-1][0], year_fact)
+                    ):
+                        point_value = quarters[-1][1]
                     else:
-                        q_fact = filtered_facts_in_report[q_indices[-1]]
-                        last_q_date = dt.datetime.strptime(q_fact['period'][1], '%Y-%m-%d')
-                        last_k_date = dt.datetime.strptime(filtered_facts_in_report[k_indices[-1]]['period'][1],
-                                                           '%Y-%m-%d')
+                        point_value = year_value - history.previous_3_quarters(
+                            first_k_date, year_value
+                        )
+            elif quarters:
+                point_value = quarters[-1][1]
+            else:
+                point_value = np.nan
+            points.append([point_value, report_date])
 
-                        if (last_k_date - dt.timedelta(days=5)) <= last_q_date <= (last_k_date + dt.timedelta(days=5)):
-                            recovered_q_value = q_fact['value']
-                        else:
-                            recovered_q_value = get_recovered_q_value(all_facts_for_recovered_q_values, first_k_date,
-                                                                      k_value)
-
-                    q_value_date_all.append([recovered_q_value, report_date])
-                    continue
-
-            q_value_date_all.append([np.nan, report_date])
-
-        return q_value_date_all
+        return points
 
 
-def previous_3_quarters(full_list, start_time, val):
-    def calculate_average(val, *args):
-        """
-        Calculate average of val minus each value in args.
-        """
-        total = val - sum(args)
-        return total / len(args)
-
-    def find_quarter_index(full_list, start_time, offset, dist_bounds):
-        """
-        Find the index of the quarter with the specified offset and distance bounds.
-        """
-        for info in full_list:
-            left_bound = dt.datetime.strptime(info[0][0], '%Y-%m-%d')
-            right_bound = dt.datetime.strptime(info[0][1], '%Y-%m-%d')
-            dist = (right_bound - left_bound).days
-
-            if (left_bound - dt.timedelta(days=offset[0])) < start_time < (left_bound + dt.timedelta(days=offset[1])) \
-                    and dist_bounds[0] < dist < dist_bounds[1]:
-                return info[1]
-
-        return 0
-
-    q1 = find_quarter_index(full_list, start_time, (10, 10), (80, 120))
-    q12 = find_quarter_index(full_list, start_time, (10, 10), (150, 200))
-    q123 = find_quarter_index(full_list, start_time, (10, 10), (250, 290))
-
-    q2 = find_quarter_index(full_list, start_time, (110, 70), (80, 120))
-    q23 = find_quarter_index(full_list, start_time, (110, 70), (150, 200))
-
-    q3 = find_quarter_index(full_list, start_time, (210, 150), (80, 120))
-
-    if q123: return q123
-    if q1: return calculate_average(val, q1, q2, q3)
-    if q12: return calculate_average(val, q12, q3)
-    if q2: return calculate_average(val, q2, q3)
-    if q23: return calculate_average(val, q23)
-    if q3: return calculate_average(val, q3)
-
-    return val / 4
+_SHARED_PERIODS = ("ltm", "qf", "af")
 
 
-standard_indicator_builders = [
-    # instant
-    InstantIndicatorBuilder('assets', ['us-gaap:Assets'], True),
-    InstantIndicatorBuilder('assets_curr', ['us-gaap:AssetsCurrent'], True),
-    InstantIndicatorBuilder('equity', ['us-gaap:StockholdersEquity'], True),
-    InstantIndicatorBuilder('liabilities', ['us-gaap:Liabilities'], True),
-    InstantIndicatorBuilder('liabilities_curr', ['us-gaap:LiabilitiesCurrent'], True),
-    InstantIndicatorBuilder('market_cap', ['us-gaap:CapitalizationLongtermDebtAndEquity'], True),
-    InstantIndicatorBuilder('debt_lt', ['us-gaap:LongTermDebt'], True),
-    InstantIndicatorBuilder('debt_st', ['us-gaap:ShortTermBorrowings'], True),
-    InstantIndicatorBuilder('goodwill', ['us-gaap:Goodwill'], True),
-    InstantIndicatorBuilder('inventory', ['us-gaap:InventoryNet'], True),
-    InstantIndicatorBuilder('ivestment_short_term',
-                            ['us-gaap:AvailableForSaleSecuritiesCurrent', 'us-gaap:MarketableSecuritiesCurrent'], True),
-    InstantIndicatorBuilder('invested_capital', ['us-gaap:MarketableSecurities'], True),
-    InstantIndicatorBuilder('shares', ['us-gaap:CommonStockSharesOutstanding', 'us-gaap:CommonStockSharesIssued'],
-                            True),
-    InstantIndicatorBuilder('ppent', ['us-gaap:PropertyPlantAndEquipmentNet'], True),
-    InstantIndicatorBuilder('cash_equivalent', ['us-gaap:CashAndCashEquivalentsAtCarryingValue'], True),
-    # period
-    PeriodIndicatorBuilder('sales_revenue', [
-        'us-gaap:SalesRevenueGoodsNet',
-        'us-gaap:SalesRevenueNet',
-        'us-gaap:RevenueFromContractWithCustomerIncludingAssessedTax'
-    ], True, 'ltm'),
-    PeriodIndicatorBuilder('total_revenue', ['us-gaap:Revenues'], True, 'ltm'),
-    PeriodIndicatorBuilder('capex', ['us-gaap:CapitalExpenditureDiscontinuedOperations'], True, 'ltm'),
-    PeriodIndicatorBuilder('cashflow_op', [
-        'us-gaap:OtherOperatingActivitiesCashFlowStatement',
-        'us-gaap:NetCashProvidedByUsedInOperatingActivities',
-        'us-gaap:NetCashProvidedByUsedInOperatingActivitiesContinuingOperations'
-    ], True, 'ltm'),
-    PeriodIndicatorBuilder('cogs', [
-        'us-gaap:CostOfGoodsAndServicesSold',
-        'us-gaap:CostOfGoodsSold',
-        'us-gaap:CostOfRevenue'
-    ], True, 'ltm'),
-    PeriodIndicatorBuilder('divs', ['us-gaap:Dividends'], True, 'ltm'),
-    PeriodIndicatorBuilder('eps', [
-        'us-gaap:EarningsPerShareDiluted',
-        'us-gaap:EarningsPerShare'
-    ], True, 'ltm'),
-    PeriodIndicatorBuilder('income', ['us-gaap:NetIncomeLoss'], True, 'ltm'),
-    PeriodIndicatorBuilder('interest_expense', ['us-gaap:InterestExpense'], True, 'ltm'),
-    PeriodIndicatorBuilder('operating_expense', ['us-gaap:OperatingExpenses'], True, 'ltm'),
-    PeriodIndicatorBuilder('operating_income', ['us-gaap:OperatingIncomeLoss'], True, 'ltm'),
-    PeriodIndicatorBuilder('rd_expense', ['us-gaap:ResearchAndDevelopmentExpense'], True, 'ltm'),
-    PeriodIndicatorBuilder('retained_earnings', ['us-gaap:PostconfirmationRetainedEarningsDeficit'], True, 'ltm'),
-    PeriodIndicatorBuilder('sales_ps', ['us-gaap:EarningsPerShareBasic'], True, 'ltm'),
-    PeriodIndicatorBuilder('sga_expense', ['us-gaap:SellingGeneralAndAdministrativeExpense'], True, 'ltm'),
+class _SharedPeriodSeries:
+    def __init__(self, builder: PeriodIndicatorBuilder, fact_data: list[SecFact]) -> None:
+        fact_data.sort(key=builder.sort_key, reverse=True)
+        self._builder: PeriodIndicatorBuilder = builder
+        self._facts: list[SecFact] = fact_data
+        self._quarters: list[QuarterPoint] | None = None
+        self._annual: SeriesDict | None = None
+        self._series: dict[str, SeriesDict] = {}
+
+    def get(self, periods: str) -> SeriesDict:
+        if periods not in self._series:
+            self._series[periods] = self._compute(periods)
+        return dict(self._series[periods])
+
+    def _quarter_data(self) -> list[QuarterPoint]:
+        if self._quarters is None:
+            self._quarters = self._builder.build_quarter_points(self._facts)
+        return self._quarters
+
+    def _annual_data(self) -> SeriesDict:
+        if self._annual is None:
+            self._annual = self._builder.build_annual_dict(self._facts)
+        return self._annual
+
+    def _compute(self, periods: str) -> SeriesDict:
+        if periods == "ltm":
+            result = self._builder.build_ltm(self._quarter_data(), self._annual_data())
+            return _ltm_series(result)
+        if periods == "qf":
+            return _quarter_series(self._quarter_data())
+        return self._annual_data()
+
+
+_MICROSECONDS_PER_DAY = 86_400_000_000
+_NEAR_WINDOW = (10 * _MICROSECONDS_PER_DAY, 10 * _MICROSECONDS_PER_DAY)
+_SECOND_WINDOW = (110 * _MICROSECONDS_PER_DAY, 70 * _MICROSECONDS_PER_DAY)
+_THIRD_WINDOW = (210 * _MICROSECONDS_PER_DAY, 150 * _MICROSECONDS_PER_DAY)
+
+
+def _microseconds(moment: dt.datetime) -> int:
+    seconds = moment.toordinal() * 86_400 + moment.hour * 3_600 + moment.minute * 60 + moment.second
+    return seconds * 1_000_000 + moment.microsecond
+
+
+def _average_remainder(val: float, *args: float) -> float:
+    return (val - sum(args)) / len(args)
+
+
+def _in_window(offset: int, window: tuple[int, int]) -> bool:
+    return -window[0] < offset < window[1]
+
+
+@dataclass(slots=True)
+class _QuarterSlots:
+    q1: float | None = None
+    q2: float | None = None
+    q3: float | None = None
+    q12: float | None = None
+    q23: float | None = None
+    q123: float | None = None
+    remaining: int = 6
+
+    def collect(self, length: int, offset: int, value: float) -> None:
+        if _within(length, _HISTORY_QUARTER_DAYS):
+            self._collect_quarter(offset, value)
+        elif _within(length, _HISTORY_HALF_YEAR_DAYS):
+            self._collect_half_year(offset, value)
+        elif _within(length, _HISTORY_THREE_QUARTER_DAYS):
+            self._collect_three_quarters(offset, value)
+
+    def _collect_quarter(self, offset: int, value: float) -> None:
+        if self.q1 is None and _in_window(offset, _NEAR_WINDOW):
+            self.q1 = value
+            self.remaining -= 1
+        if self.q2 is None and _in_window(offset, _SECOND_WINDOW):
+            self.q2 = value
+            self.remaining -= 1
+        if self.q3 is None:
+            self.q3 = value
+            self.remaining -= 1
+
+    def _collect_half_year(self, offset: int, value: float) -> None:
+        if self.q12 is None and _in_window(offset, _NEAR_WINDOW):
+            self.q12 = value
+            self.remaining -= 1
+        if self.q23 is None and _in_window(offset, _SECOND_WINDOW):
+            self.q23 = value
+            self.remaining -= 1
+
+    def _collect_three_quarters(self, offset: int, value: float) -> None:
+        if self.q123 is None and _in_window(offset, _NEAR_WINDOW):
+            self.q123 = value
+            self.remaining -= 1
+
+    def _known_quarters(self) -> tuple[float, ...]:
+        if self.q1:
+            return (self.q1, self.q2 or 0, self.q3 or 0)
+        if self.q12:
+            return (self.q12, self.q3 or 0)
+        if self.q2:
+            return (self.q2, self.q3 or 0)
+        if self.q23:
+            return (self.q23,)
+        if self.q3:
+            return (self.q3,)
+        return ()
+
+    def estimate(self, val: float) -> float:
+        if self.q123:
+            return self.q123
+        known = self._known_quarters()
+        if not known:
+            return val / _QUARTERS_PER_YEAR
+        return _average_remainder(val, *known)
+
+
+class _QuarterHistory:
+    def __init__(self, entries: list[tuple[str | list[str], float]]) -> None:
+        self._entries: list[tuple[str | list[str], float]] = entries
+        self._starts: list[int] = []
+        self._lengths: list[int] = []
+
+    def _parse_next(self) -> None:
+        period = self._entries[len(self._starts)][0]
+        start = _microseconds(_parse_day(period[0]))
+        end = _microseconds(_parse_day(period[1]))
+        self._starts.append(start)
+        self._lengths.append((end - start) // _MICROSECONDS_PER_DAY)
+
+    def previous_3_quarters(self, start_time: dt.datetime, val: float) -> float:
+        moment = _microseconds(start_time)
+        starts = self._starts
+        lengths = self._lengths
+        slots = _QuarterSlots()
+
+        for index, entry in enumerate(self._entries):
+            if index == len(starts):
+                self._parse_next()
+            offset = moment - starts[index]
+            if not -_THIRD_WINDOW[0] < offset < _THIRD_WINDOW[1]:
+                continue
+            slots.collect(lengths[index], offset, entry[1])
+            if slots.remaining == 0:
+                break
+
+        return slots.estimate(val)
+
+
+def previous_3_quarters(
+    full_list: list[tuple[str | list[str], float]], start_time: dt.datetime, val: float
+) -> float:
+    return _QuarterHistory(full_list).previous_3_quarters(start_time, val)
+
+
+standard_indicator_builders: list[IndicatorBuilder] = [
+    InstantIndicatorBuilder("assets", ["us-gaap:Assets"], True),
+    InstantIndicatorBuilder("assets_curr", ["us-gaap:AssetsCurrent"], True),
+    InstantIndicatorBuilder("equity", ["us-gaap:StockholdersEquity"], True),
+    InstantIndicatorBuilder("liabilities", ["us-gaap:Liabilities"], True),
+    InstantIndicatorBuilder("liabilities_curr", ["us-gaap:LiabilitiesCurrent"], True),
+    InstantIndicatorBuilder("market_cap", ["us-gaap:CapitalizationLongtermDebtAndEquity"], True),
+    InstantIndicatorBuilder("debt_lt", ["us-gaap:LongTermDebt"], True),
+    InstantIndicatorBuilder("debt_st", ["us-gaap:ShortTermBorrowings"], True),
+    InstantIndicatorBuilder("goodwill", ["us-gaap:Goodwill"], True),
+    InstantIndicatorBuilder("inventory", ["us-gaap:InventoryNet"], True),
+    InstantIndicatorBuilder(
+        "ivestment_short_term",
+        ["us-gaap:AvailableForSaleSecuritiesCurrent", "us-gaap:MarketableSecuritiesCurrent"],
+        True,
+    ),
+    InstantIndicatorBuilder("invested_capital", ["us-gaap:MarketableSecurities"], True),
+    InstantIndicatorBuilder(
+        "shares", ["us-gaap:CommonStockSharesOutstanding", "us-gaap:CommonStockSharesIssued"], True
+    ),
+    InstantIndicatorBuilder("ppent", ["us-gaap:PropertyPlantAndEquipmentNet"], True),
+    InstantIndicatorBuilder(
+        "cash_equivalent", ["us-gaap:CashAndCashEquivalentsAtCarryingValue"], True
+    ),
+    PeriodIndicatorBuilder(
+        "sales_revenue",
+        [
+            "us-gaap:SalesRevenueGoodsNet",
+            "us-gaap:SalesRevenueNet",
+            "us-gaap:RevenueFromContractWithCustomerIncludingAssessedTax",
+        ],
+        True,
+        "ltm",
+    ),
+    PeriodIndicatorBuilder("total_revenue", ["us-gaap:Revenues"], True, "ltm"),
+    PeriodIndicatorBuilder(
+        "capex", ["us-gaap:CapitalExpenditureDiscontinuedOperations"], True, "ltm"
+    ),
+    PeriodIndicatorBuilder(
+        "cashflow_op",
+        [
+            "us-gaap:OtherOperatingActivitiesCashFlowStatement",
+            "us-gaap:NetCashProvidedByUsedInOperatingActivities",
+            "us-gaap:NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
+        ],
+        True,
+        "ltm",
+    ),
+    PeriodIndicatorBuilder(
+        "cogs",
+        ["us-gaap:CostOfGoodsAndServicesSold", "us-gaap:CostOfGoodsSold", "us-gaap:CostOfRevenue"],
+        True,
+        "ltm",
+    ),
+    PeriodIndicatorBuilder("divs", ["us-gaap:Dividends"], True, "ltm"),
+    PeriodIndicatorBuilder(
+        "eps", ["us-gaap:EarningsPerShareDiluted", "us-gaap:EarningsPerShare"], True, "ltm"
+    ),
+    PeriodIndicatorBuilder("income", ["us-gaap:NetIncomeLoss"], True, "ltm"),
+    PeriodIndicatorBuilder("interest_expense", ["us-gaap:InterestExpense"], True, "ltm"),
+    PeriodIndicatorBuilder("operating_expense", ["us-gaap:OperatingExpenses"], True, "ltm"),
+    PeriodIndicatorBuilder("operating_income", ["us-gaap:OperatingIncomeLoss"], True, "ltm"),
+    PeriodIndicatorBuilder("rd_expense", ["us-gaap:ResearchAndDevelopmentExpense"], True, "ltm"),
+    PeriodIndicatorBuilder(
+        "retained_earnings", ["us-gaap:PostconfirmationRetainedEarningsDeficit"], True, "ltm"
+    ),
+    PeriodIndicatorBuilder("sales_ps", ["us-gaap:EarningsPerShareBasic"], True, "ltm"),
+    PeriodIndicatorBuilder(
+        "sga_expense", ["us-gaap:SellingGeneralAndAdministrativeExpense"], True, "ltm"
+    ),
 ]
 
 
-def append_period_variants(builder_list, s):
-    return builder_list + [
-        PeriodIndicatorBuilder(s.alias + '_ltm', s.facts, s.use_report_date, 'ltm'),
-        PeriodIndicatorBuilder(s.alias + '_af', s.facts, s.use_report_date, 'af'),
-        PeriodIndicatorBuilder(s.alias + '_qf', s.facts, s.use_report_date, 'qf')
+def append_period_variants(
+    builder_list: list[PeriodIndicatorBuilder], s: PeriodIndicatorBuilder
+) -> list[PeriodIndicatorBuilder]:
+    return [
+        *builder_list,
+        PeriodIndicatorBuilder(s.alias + "_ltm", s.facts, s.use_report_date, "ltm"),
+        PeriodIndicatorBuilder(s.alias + "_af", s.facts, s.use_report_date, "af"),
+        PeriodIndicatorBuilder(s.alias + "_qf", s.facts, s.use_report_date, "qf"),
     ]
 
 
-additional_builders = []
-for s in standard_indicator_builders:
-    if isinstance(s, PeriodIndicatorBuilder):
-        additional_builders.extend(append_period_variants([], s))
+additional_builders: list[PeriodIndicatorBuilder] = [
+    variant
+    for base in standard_indicator_builders
+    if isinstance(base, PeriodIndicatorBuilder)
+    for variant in append_period_variants([], base)
+]
 
 standard_indicator_builders.extend(additional_builders)
 
-if __name__ == '__main__':
-    import qnt.data.stocks as qds
-    import qnt.data.common as qdc
 
-    qdc.BASE_URL = 'http://127.0.0.1:8001/'
+def load_indicators(
+    assets: Sequence[AssetInfo],
+    time_coord: xr.DataArray,
+    standard_indicators: Collection[str] | None = None,
+    builders: Iterable["IndicatorBuilder"] | None = None,
+    start_date_offset: dt.timedelta | float = _DEFAULT_START_DATE_OFFSET,
+    fill_strategy: Callable[[xr.DataArray], xr.DataArray] = _ffill_time,
+) -> xr.DataArray | None:
+    cik2id = {cik: a["id"] for a in assets if (cik := a.get("cik")) is not None}
+    min_date = pd.Timestamp(time_coord.min().values.item()).to_pydatetime().date() - parse_tail(
+        start_date_offset
+    )
+    max_date = pd.Timestamp(time_coord.max().values.item()).to_pydatetime().date()
+    indicator_dicts = load_indicator_dicts(
+        list(cik2id.keys()), standard_indicators, builders, min_date, max_date
+    )
 
-    assets = qds.load_assets()
-    data = qds.load_data(assets)
+    fields: list[str] = []
+    asset_ids: list[str] = []
+    asset_positions: list[int] = []
+    field_positions: list[int] = []
+    dates: list[str] = []
+    values: list[float | None] = []
 
-    indicators = secgov_load_indicators(assets, data.time)
-    log_info(indicators)
+    for cik, inds in indicator_dicts:
+        if not asset_ids:
+            fields = list(inds.keys())
+        for field_position, series in enumerate(inds.values()):
+            points = series if len(series) > 0 else {min_date.isoformat(): np.nan}
+            asset_positions.extend(itertools.repeat(len(asset_ids), len(points)))
+            field_positions.extend(itertools.repeat(field_position, len(points)))
+            dates.extend(points.keys())
+            values.extend(points.values())
+        asset_ids.append(cik2id[cik])
+
+    if len(asset_ids) == 0:
+        return None
+
+    if not all(str(day)[4:5] == "-" for day in dates):  # numpy reads "20200205" as a year
+        date_values = pd.Index(dates).astype(time_coord.dtype).to_numpy()
+    else:
+        try:
+            date_values = np.array(dates, dtype=time_coord.dtype)
+        except ValueError:  # numpy rejects "2020-2-5"; pandas parsed it in the old code
+            date_values = pd.Index(dates).astype(time_coord.dtype).to_numpy()
+    time_values = np.array(time_coord.coords["time"].values, dtype="datetime64[ns]")
+    if not pd.Index(time_values).is_unique:  # the old code aligned with xr.align, which refuses it
+        raise ValueError(
+            "cannot reindex or align along dimension 'time' because the (pandas) index has "
+            "duplicate values"
+        )
+    # in the unit of time_coord ("datetime64[s]" stays "[s]"), as the old code aligned with it
+    times = np.union1d(date_values, time_values).astype(time_coord.dtype, copy=False)
+    cube = np.full((len(asset_ids), len(fields), len(times)), np.nan, dtype=np.float64)
+    cube[
+        np.array(asset_positions, dtype=np.intp),
+        np.array(field_positions, dtype=np.intp),
+        np.searchsorted(times, date_values),
+    ] = np.array(values, dtype=np.float64)
+    idc_arr = xr.DataArray(
+        cube,
+        dims=("asset", "field", "time"),
+        coords={  # in the order the old code left them in .coords
+            "field": pd.Index(fields, name="field"),
+            "time": times,
+            "asset": pd.Index(asset_ids, name="asset"),
+        },
+    )
+
+    idc_arr = fill_strategy(idc_arr)
+    idc_arr = idc_arr.sel(time=time_coord)
+
+    idc_arr.name = "secgov_indicators"
+    return idc_arr.transpose("time", "field", "asset")
+
+
+secgov_load_indicators = deprecated_wrap(load_indicators)
+
+
+def load_indicator_dicts(
+    ciks: list[str],
+    standard_indicators: Collection[str] | None = None,
+    builders: Iterable["IndicatorBuilder"] | None = None,
+    min_date: str | dt.date | None = None,
+    max_date: str | dt.date | None = None,
+    tail: dt.timedelta | float = DEFAULT_TAIL,
+) -> Generator[tuple[str, dict[str, SeriesDict]]]:
+    all_builders = list(builders or [])
+
+    if standard_indicators is None:
+        all_builders.extend(standard_indicator_builders)
+    else:
+        all_builders.extend(
+            filter(lambda si: si.alias in standard_indicators, standard_indicator_builders)
+        )
+
+    fact_names = list(dict.fromkeys(fact for builder in all_builders for fact in builder.facts))
+
+    for group in load_facts(
+        ciks,
+        fact_names,
+        min_date=min_date,
+        max_date=max_date,
+        skip_segment=True,
+        tail=tail,
+        columns=[
+            "cik",
+            "report_id",
+            "report_type",
+            "report_date",
+            "fact_name",
+            "period",
+            "period_length",
+        ],
+        group_by_cik=True,
+    ):
+        cik, facts_for_cik = group
+        yield (cik, _build_cik_indicators(all_builders, facts_for_cik))
+
+
+secgov_load_indicator_dicts = deprecated_wrap(load_indicator_dicts)
+
+
+def _build_cik_indicators(
+    builders: Iterable["IndicatorBuilder"], facts_for_cik: list[SecFact]
+) -> dict[str, SeriesDict]:
+    facts_by_name: dict[str, list[SecFact]] = {}
+    for fact in facts_for_cik:
+        facts_by_name.setdefault(fact["fact_name"], []).append(fact)
+
+    def facts_of(builder: "IndicatorBuilder") -> list[SecFact]:
+        return [
+            fact for name in dict.fromkeys(builder.facts) for fact in facts_by_name.get(name, ())
+        ]
+
+    shared: dict[tuple[tuple[str, ...], bool], _SharedPeriodSeries] = {}
+    indicators: dict[str, SeriesDict] = {}
+    for builder in builders:
+        if type(builder) is InstantIndicatorBuilder:
+            indicators[builder.alias] = builder.build_series_dict(facts_of(builder))
+        elif (
+            type(builder) is PeriodIndicatorBuilder
+            and builder.periods in _SHARED_PERIODS
+            and builder.build_ltm is IndicatorUtils.build_ltm_with_remove_gaps
+        ):
+            key = (tuple(builder.facts), builder.use_report_date)
+            if key not in shared:
+                shared[key] = _SharedPeriodSeries(builder, facts_of(builder))
+            indicators[builder.alias] = shared[key].get(builder.periods)
+        else:
+            indicators[builder.alias] = builder.build_series_dict(
+                [fact for fact in facts_for_cik if fact["fact_name"] in builder.facts]
+            )
+    return indicators

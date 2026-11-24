@@ -8,16 +8,17 @@ import pandas as pd
 import pytest
 import xarray as xr
 
+import qnt.data.secgov as qnsec
 import qnt.data.secgov_fundamental as qnfund
 import qnt.data.secgov_indicators as qnind
+from qnt.data.secgov_indicators import AssetInfo
 from qnt.tests.hl_server import FakeServer, Query
 from qnt.tests.hl_support import business_days, make_data, renamed_assets
 
 pytestmark = pytest.mark.usefixtures("quiet_tracking")
 
 CIK = "0000001"
-Fact: TypeAlias = dict[str, object]
-AssetInfo: TypeAlias = dict[str, object]
+Fact: TypeAlias = qnsec.SecFact
 
 QUARTERS = [
     ("10-Q", "2019-05-10", "2019-01-01", "2019-03-31", 89, 100.0),
@@ -189,6 +190,36 @@ def test_unknown_company_yields_no_indicators() -> None:
     assert qnind.load_indicators(other, calendar(), standard_indicators=["assets"]) is None
 
 
+def test_ltm_gap_handling_and_builder_validation() -> None:
+    quarters: list[qnind.QuarterPoint] = [
+        (1.0, "2020-01-10"),
+        (2.0, "2020-02-20"),
+        (3.0, "2020-04-01"),
+        (4.0, "2020-05-15"),
+    ]
+    points = qnind.IndicatorUtils.build_ltm_with_remove_gaps(quarters, {"2019-12-31": 7.0})
+    assert [(value, stamp.date().isoformat()) for value, stamp in points] == [
+        (7.0, "2019-12-31"),
+        (10.0, "2020-05-15"),
+        (0, "2021-05-30"),
+    ]
+
+    sparse: list[qnind.QuarterPoint] = [
+        (1.0, "2019-01-10"),
+        (2.0, "2019-06-20"),
+        (3.0, "2019-10-01"),
+        (4.0, "2020-03-15"),
+    ]
+    assert qnind.IndicatorUtils.build_ltm_with_remove_gaps(sparse, {}) == []
+
+    builder = qnind.PeriodIndicatorBuilder("odd", ["us-gaap:Revenues"], True, "monthly")
+    with pytest.raises(ValueError, match="Unsupported periods value: monthly"):
+        builder.build_series_dict(flow_facts("us-gaap:Revenues"))
+    with pytest.raises(NotImplementedError):
+        qnind.IndicatorBuilder("x", ["a"], True).build_series_dict([])
+    assert qnind.InstantIndicatorBuilder("empty", ["a"], True).build_series_dict([]) == {}
+
+
 def test_year_end_quarter_is_recovered_from_year_to_date_facts() -> None:
     facts = flow_facts("us-gaap:Revenues")
     quarterly = qnind.PeriodIndicatorBuilder("qf", ["us-gaap:Revenues"], True, "qf")
@@ -217,7 +248,7 @@ def test_year_end_quarter_is_recovered_from_year_to_date_facts() -> None:
 
 
 def test_segment_facts_are_summed_when_no_total_is_reported() -> None:
-    def fact(segment: str | None, value: float) -> Fact:
+    def fact(segment: str | None, value: float) -> qnsec.SecFact:
         return {
             "cik": CIK,
             "report_id": 1,
@@ -234,6 +265,43 @@ def test_segment_facts_are_summed_when_no_total_is_reported() -> None:
     assert [f["value"] for f in qnind.IndicatorUtils.get_restored_by_segment(segments)] == [25.0]
     with_total = [*segments, fact(None, 40.0)]
     assert [f["value"] for f in qnind.IndicatorUtils.get_restored_by_segment(with_total)] == [40.0]
+
+
+def test_raw_form_and_fact_loading(server: FakeServer, library: Library) -> None:
+    pages: list[list[dict[str, int]]] = [[{"id": 1}, {"id": 2}], [{"id": 3}], []]
+    seen: list[dict[str, object]] = []
+
+    def serve_forms(body: bytes | None, _query: Query) -> bytes:
+        assert body is not None
+        seen.append(json.loads(body))
+        return json.dumps(pages[len(seen) - 1]).encode()
+
+    server.route("sec.gov/forms", serve_forms)
+    forms = list(
+        qnsec.load_forms(ciks=[CIK], types=["10-K"], min_date="2019-01-01", max_date="2020-01-01")
+    )
+    assert [f["id"] for f in forms] == [1, 2, 3]
+    assert [p.get("offset") for p in seen] == [None, 2, 3]
+    assert seen[0]["types"] == ["10-K"]
+    with pytest.raises(TypeError, match="tail must be specified"):
+        list(qnsec.load_forms(ciks=[CIK]))
+
+    grouped = list(
+        qnsec.load_facts(
+            [CIK],
+            ["us-gaap:Assets"],
+            min_date="2019-01-01",
+            max_date="2021-06-30",
+            group_by_cik=True,
+        )
+    )
+    assert [g[0] for g in grouped] == [CIK]
+    assert len(grouped[0][1]) == 3
+    flat = list(
+        qnsec.load_facts([CIK], ["us-gaap:Assets"], min_date="2019-01-01", max_date="2021-06-30")
+    )
+    assert [f["value"] for f in flat] == [1000.0, 1050.0, 1200.0]
+    assert library.requests[-1]["skip_segment"] is False
 
 
 def stocks_market() -> xr.DataArray:

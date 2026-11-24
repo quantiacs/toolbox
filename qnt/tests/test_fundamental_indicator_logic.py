@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import math
 from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass
-from typing import Any, Protocol, TypeAlias, cast
+from typing import Protocol, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -12,34 +13,54 @@ import pandas as pd
 import pytest
 import xarray as xr
 
-from qnt.data import secgov_fundamental as sf, secgov_indicators as si
+from qnt.data import secgov as sg, secgov_fundamental as sf, secgov_indicators as si
 from qnt.data.common import DEFAULT_TAIL
+from qnt.data.secgov import SecFact
 from qnt.data.secgov_indicators import (
+    AssetInfo,
     IndicatorBuilder,
     IndicatorUtils,
     InstantIndicatorBuilder,
     PeriodIndicatorBuilder,
+    Point,
+    QuarterPoint,
+    SeriesDict,
     append_period_variants,
     load_indicator_dicts,
     load_indicators,
     standard_indicator_builders,
 )
+from qnt.tests.test_fundamental_mutation_gaps import COMPUTED_RECOVERY, prev, quarter
 from qnt.tests.test_fundamental_synthetic_loop import TIMES, asset, identity_builder, make_market
 
-AssetInfo: TypeAlias = dict[str, str]
-SecFact: TypeAlias = dict[str, Any]
-IndicatorSpec: TypeAlias = dict[str, Any]
-SeriesDict: TypeAlias = dict[str, float | None]
-
 NAN = float("nan")
+D0 = dt.datetime(2001, 1, 1)
 GAP = dt.timedelta(days=380)
 FACT_X = "us-gaap:RevenueX"
 FACT_Y = "us-gaap:RevenueY"
 DEP = "us-gaap:Depreciation"
+NET_INCOME = "us-gaap:NetIncomeLoss"
+
+
+def at(days: int) -> dt.datetime:
+    return D0 + dt.timedelta(days=days)
+
+
+def iso(days: int) -> str:
+    return at(days).date().isoformat()
 
 
 def tail_key(date: str) -> str:
     return (dt.datetime.fromisoformat(date) + GAP).strftime("%Y-%m-%d")
+
+
+def is_nan(value: float | None) -> bool:
+    return value is not None and math.isnan(value)
+
+
+def pairs(points: list[Point] | list[QuarterPoint]) -> list[tuple[object, ...]]:
+    """Points as tuples, to compare values: the strategies return lists, as the old code did."""
+    return [tuple(point) for point in points]
 
 
 def same_value(left: float | None, right: float | None) -> bool:
@@ -101,6 +122,114 @@ def period_builder(periods: str, use_report_date: bool = True) -> PeriodIndicato
 
 def test_fill_gaps_of_empty_series_is_empty() -> None:
     assert IndicatorUtils.build_series_fill_gaps([]) == []
+
+
+def test_fill_gaps_sorts_by_date_and_closes_the_series_with_a_zero() -> None:
+    series: list[Point] = [(20.0, at(10)), (10.0, at(20)), (30.0, at(0))]
+    assert pairs(IndicatorUtils.build_series_fill_gaps(series)) == [
+        (30.0, at(0)),
+        (20.0, at(10)),
+        (10.0, at(20)),
+        (0, at(400)),
+    ]
+
+
+@pytest.mark.parametrize(("gap", "zero_day"), [(379, None), (380, 380), (381, 380), (500, 380)])
+def test_fill_gaps_inserts_a_zero_380_days_after_the_previous_point(
+    gap: int, zero_day: int | None
+) -> None:
+    expected: list[Point] = [(5.0, at(0))]
+    if zero_day is not None:
+        expected.append((0, at(zero_day)))
+    expected += [(7.0, at(gap)), (0, at(gap + 380))]
+    assert pairs(IndicatorUtils.build_series_fill_gaps([(5.0, at(0)), (7.0, at(gap))])) == expected
+
+
+def test_fill_gaps_measures_each_gap_from_the_previous_point() -> None:
+    series: list[Point] = [(1.0, at(0)), (2.0, at(400)), (3.0, at(500))]
+    assert pairs(IndicatorUtils.build_series_fill_gaps(series)) == [
+        (1.0, at(0)),
+        (0, at(380)),
+        (2.0, at(400)),
+        (3.0, at(500)),
+        (0, at(880)),
+    ]
+
+
+@pytest.mark.parametrize(("age", "closed"), [(379, False), (380, True)])
+def test_fill_gaps_closes_the_series_only_when_the_last_point_is_380_days_old(
+    age: int, closed: bool
+) -> None:
+    now = dt.datetime.today()
+    second = now - dt.timedelta(days=990)
+    last = now - dt.timedelta(days=age)
+    series: list[Point] = [(1.0, now - dt.timedelta(days=1000)), (2.0, second), (3.0, last)]
+    expected: list[Point] = [*series[:2], (0, second + GAP), (3.0, last)]
+    if closed:
+        expected.append((0, last + GAP))
+    assert pairs(IndicatorUtils.build_series_fill_gaps(series)) == expected
+
+
+# build_ltm_with_remove_gaps
+
+
+def q(days: int, value: float | None) -> QuarterPoint:
+    return (value, iso(days))
+
+
+def ltm(quarters: list[QuarterPoint], annual: SeriesDict | None = None) -> list[tuple[object, ...]]:
+    return pairs(IndicatorUtils.build_ltm_with_remove_gaps(quarters, annual or {}))
+
+
+def test_ltm_is_a_sliding_sum_of_four_quarters_taken_in_date_order() -> None:
+    quarters = [q(180, 4.0), q(360, 16.0), q(0, 8.0), q(270, 2.0), q(90, 1.0)]
+    assert ltm(quarters) == [(15.0, at(270)), (23.0, at(360)), (0, at(740))]
+
+
+def test_ltm_ignores_missing_and_nan_quarter_values_in_the_sum() -> None:
+    quarters = [q(0, 1.0), q(90, None), q(180, NAN), q(270, 4.0)]
+    assert ltm(quarters) == [(5.0, at(270)), (0, at(650))]
+
+
+@pytest.mark.parametrize("gap", [100, 120])
+def test_ltm_keeps_one_window_while_quarters_are_at_most_120_days_apart(gap: int) -> None:
+    first = [q(0, 1.0), q(90, 2.0), q(180, 4.0), q(270, 8.0)]
+    start = 270 + gap
+    second = [q(start + 90 * i, value) for i, value in enumerate([16.0, 32.0, 64.0, 128.0])]
+    assert ltm(first + second) == [
+        (15.0, at(270)),
+        (30.0, at(start)),
+        (60.0, at(start + 90)),
+        (120.0, at(start + 180)),
+        (240.0, at(start + 270)),
+        (0, at(start + 270 + 380)),
+    ]
+
+
+def test_ltm_restarts_the_window_after_a_gap_of_more_than_120_days() -> None:
+    first = [q(0, 1.0), q(90, 2.0), q(180, 4.0), q(270, 8.0)]
+    second = [q(391 + 90 * i, value) for i, value in enumerate([16.0, 32.0, 64.0, 128.0])]
+    assert ltm(first + second) == [
+        (15.0, at(270)),
+        (0, at(650)),
+        (240.0, at(661)),
+        (0, at(1041)),
+    ]
+
+
+def test_ltm_adds_annual_values_for_dates_without_a_quarter_sum() -> None:
+    quarters = [q(0, 8.0), q(90, 1.0), q(180, 4.0), q(270, 2.0), q(360, 16.0)]
+    annual: SeriesDict = {iso(270): 100.0, iso(-100): 77.0}
+    assert ltm(quarters, annual) == [
+        (77.0, at(-100)),
+        (15.0, at(270)),
+        (23.0, at(360)),
+        (0, at(740)),
+    ]
+
+
+def test_ltm_without_quarters_is_built_from_annual_values() -> None:
+    assert ltm([], {iso(300): 5.0, iso(0): 3.0}) == [(3.0, at(0)), (5.0, at(300)), (0, at(680))]
 
 
 # get_filtered and get_restored_by_segment
@@ -217,8 +346,6 @@ def test_amortization_is_last_year_plus_current_minus_previous_year_to_date() ->
         ("S-1", 364, False),
     ],
 )
-
-
 def test_amortization_recognises_a_year_by_report_type_and_length(
     report_type: str, length: float, recognised: bool
 ) -> None:
@@ -271,8 +398,6 @@ def test_amortization_rejects_year_to_date_pairs_outside_the_quarter_ranges(leng
     ("report_type", "accepted"),
     [("10-Q", True), ("10-Q/A", True), ("10-K", False), ("10-K/A", False), ("8-K", False)],
 )
-
-
 def test_amortization_pairs_need_a_quarterly_report_type(report_type: str, accepted: bool) -> None:
     result = IndicatorUtils.get_ltm_amortization(DEP, year_to_date_pair(100, report_type))
     assert_series(result, {"2020-02-20": 100.0, "2020-05-10": 105.0 if accepted else NAN})
@@ -291,8 +416,6 @@ def test_amortization_pairs_need_a_quarterly_report_type(report_type: str, accep
         (500, False),
     ],
 )
-
-
 def test_amortization_leaves_year_long_facts_out_of_the_quarter_facts(
     length: float, year_long: bool
 ) -> None:
@@ -319,6 +442,131 @@ def test_amortization_ignores_facts_without_value_or_length_among_quarter_facts(
 # PeriodIndicatorBuilder
 
 
+@pytest.mark.parametrize(
+    ("length", "expected"),
+    [
+        (30, NAN),
+        (74, NAN),
+        (75, NAN),
+        (76, 10.0),
+        (119, 10.0),
+        (120, NAN),
+        (200, NAN),
+        (339, NAN),
+        (340, NAN),
+        (341, 2.5),
+        (379, 2.5),
+        (380, NAN),
+        (500, NAN),
+    ],
+)
+def test_report_length_decides_between_quarter_year_and_neither(
+    length: float, expected: float
+) -> None:
+    fact = sec_fact(FACT_X, ["2020-01-01", "2020-12-31"], length, 10.0, "10-Q", "2020-05-01")
+    points = period_builder("qf").build_quarter_points([fact])
+    assert len(points) == 1
+    assert points[0][1] == "2020-05-01"
+    assert same_value(points[0][0], expected)
+
+
+@pytest.mark.parametrize(
+    ("report_type", "length", "value", "expected"),
+    [
+        ("10-Q", 90, 8.0, 8.0),
+        ("10-Q/A", 90, 8.0, 8.0),
+        ("10-K", 90, 8.0, 8.0),
+        ("10-K/A", 90, 8.0, 8.0),
+        ("8-K", 90, 8.0, NAN),
+        ("S-1", 90, 8.0, NAN),
+        ("10-Q", 90, None, NAN),
+        ("10-Q", None, 8.0, NAN),
+    ],
+)
+def test_only_reports_with_type_value_and_length_make_a_quarter(
+    report_type: str, length: float | None, value: float | None, expected: float
+) -> None:
+    fact = sec_fact(FACT_X, ["2020-01-01", "2020-03-31"], length, value, report_type, "2020-05-01")
+    points = period_builder("qf").build_quarter_points([fact])
+    assert len(points) == 1
+    assert same_value(points[0][0], expected)
+
+
+def test_quarter_of_the_latest_period_is_taken_from_a_report() -> None:
+    prior = sec_fact(FACT_X, ["2019-04-01", "2019-06-30"], 90, 3.0, "10-Q", "2020-08-01")
+    current = sec_fact(FACT_X, ["2020-04-01", "2020-06-30"], 91, 8.0, "10-Q", "2020-08-01")
+    assert pairs(period_builder("qf").build_quarter_points([current, prior])) == [
+        (8.0, "2020-08-01")
+    ]
+
+
+def test_first_year_report_gives_a_quarter_of_the_latest_year_and_next_report_follows() -> None:
+    fy2019 = sec_fact(FACT_X, ["2019-01-01", "2019-12-31"], 364, 360.0, "10-K", "2021-02-20")
+    fy2020 = sec_fact(FACT_X, ["2020-01-01", "2020-12-31"], 365, 400.0, "10-K", "2021-02-20")
+    later = sec_fact(FACT_X, ["2021-01-01", "2021-03-31"], 90, 9.0, "10-Q", "2021-05-10")
+    points = period_builder("qf").build_quarter_points([later, fy2019, fy2020])
+    assert pairs(points) == [(100.0, "2021-02-20"), (9.0, "2021-05-10")]
+
+
+A_DATE = dt.date(2020, 5, 1)
+
+
+def year_report_after_quarter_reports(
+    gap: int, with_earlier_quarter: bool = False
+) -> list[tuple[object, ...]]:
+    b_date = (A_DATE + dt.timedelta(days=gap)).isoformat()
+    facts = [
+        sec_fact(FACT_X, ["2020-01-01", "2020-03-31"], 90, 10.0, "10-Q", A_DATE.isoformat()),
+        sec_fact(FACT_X, ["2019-01-01", "2019-12-31"], 364, 360.0, "10-K", b_date),
+        sec_fact(FACT_X, ["2020-01-01", "2020-12-31"], 365, 400.0, "10-K", b_date),
+        sec_fact(FACT_X, ["2020-07-01", "2020-09-30"], 91, 70.0, "10-K", b_date),
+        sec_fact(FACT_X, ["2020-10-01", "2020-12-31"], 91, 100.0, "10-K", b_date),
+        sec_fact(FACT_X, ["2022-01-01", "2022-03-31"], 90, 9.0, "10-Q", "2022-05-01"),
+    ]
+    if with_earlier_quarter:
+        facts.append(sec_fact(FACT_X, ["2019-01-01", "2019-03-31"], 90, 7.0, "10-Q", "2019-05-01"))
+    return pairs(period_builder("qf").build_quarter_points(facts))
+
+
+def test_year_report_within_360_days_takes_the_reported_fourth_quarter() -> None:
+    b_date = (A_DATE + dt.timedelta(days=360)).isoformat()
+    assert year_report_after_quarter_reports(360) == [
+        (10.0, "2020-05-01"),
+        (100.0, b_date),
+        (9.0, "2022-05-01"),
+    ]
+
+
+def test_year_report_after_more_than_360_days_recovers_the_quarter_from_the_year() -> None:
+    points = year_report_after_quarter_reports(361)
+    b_date = (A_DATE + dt.timedelta(days=361)).isoformat()
+    assert [point[1] for point in points] == ["2020-05-01", b_date, "2022-05-01"]
+    assert points[0][0] == 10.0
+    assert points[1][0] == pytest.approx(COMPUTED_RECOVERY)
+    assert points[2][0] == 9.0
+
+
+def test_year_report_gap_is_counted_from_the_previous_report() -> None:
+    b_date = (A_DATE + dt.timedelta(days=360)).isoformat()
+    assert year_report_after_quarter_reports(360, with_earlier_quarter=True) == [
+        (7.0, "2019-05-01"),
+        (10.0, "2020-05-01"),
+        (100.0, b_date),
+        (9.0, "2022-05-01"),
+    ]
+
+
+def test_year_report_without_a_quarter_recovers_it_from_the_latest_year() -> None:
+    facts = [
+        sec_fact(FACT_X, ["2020-01-01", "2020-03-31"], 90, 10.0, "10-Q", "2020-05-01"),
+        sec_fact(FACT_X, ["2019-01-01", "2019-12-31"], 364, 360.0, "10-K", "2021-02-15"),
+        sec_fact(FACT_X, ["2020-01-01", "2020-12-31"], 365, 400.0, "10-K", "2021-02-15"),
+    ]
+    points = period_builder("qf").build_quarter_points(facts)
+    assert [point[1] for point in points] == ["2020-05-01", "2021-02-15"]
+    assert points[1][0] == pytest.approx(COMPUTED_RECOVERY)
+
+
 def test_annual_series_takes_only_year_long_facts() -> None:
     period = ["2019-01-01", "2019-12-31"]
     facts = [
@@ -342,6 +590,11 @@ def test_annual_series_takes_the_latest_year_of_a_report() -> None:
         sec_fact(FACT_X, ["2020-01-01", "2020-12-31"], 365, 2.0, "10-K", "2021-02-20"),
     ]
     assert period_builder("af").build_series_dict(facts) == {"2021-02-20": 2.0}
+
+
+def test_unsupported_periods_value_raises() -> None:
+    with pytest.raises(ValueError, match="Unsupported periods"):
+        period_builder("monthly").build_series_dict([])
 
 
 # InstantIndicatorBuilder
@@ -580,8 +833,6 @@ def test_load_indicators_builds_the_cube_in_cik_order_and_fills_forward(
     [([asset("AAA", "c1")], ["c1"]), ([asset("NOC")], [])],
     ids=["no-dicts", "no-cik-assets"],
 )
-
-
 def test_load_indicators_returns_none_without_data_to_fill(
     monkeypatch: pytest.MonkeyPatch, assets: list[AssetInfo], expected_ciks: list[str]
 ) -> None:
@@ -602,7 +853,8 @@ def test_load_indicators_single_asset_with_custom_offset_and_fill(
     seen: list[list[str]] = []
 
     def no_fill(arr: xr.DataArray) -> xr.DataArray:
-        seen.append([str(moment)[:10] for moment in np.array(arr.coords["time"].values, dtype="datetime64[ns]")])
+        times = np.array(arr.coords["time"].values, dtype="datetime64[ns]")
+        seen.append([str(moment)[:10] for moment in times])
         return arr
 
     unfilled = load_indicators(
@@ -619,19 +871,72 @@ def test_load_indicators_single_asset_with_custom_offset_and_fill(
     assert_cell(filled, "AAA", "f1", [1.0, 2.0])
 
 
+# secgov_fundamental.get_computed_facts
+
+
+def patch_fundamental_loaders(
+    monkeypatch: pytest.MonkeyPatch,
+    assets: list[AssetInfo],
+    groups: list[tuple[str, list[SecFact]]],
+) -> None:
+    def fake_list(
+        min_date: object = None, max_date: object = None, tail: object = None, stocks_type: str = ""
+    ) -> list[AssetInfo]:
+        return assets
+
+    def fake_facts(
+        ciks: list[str], fact_names: list[str], **kwargs: object
+    ) -> Iterator[tuple[str, list[SecFact]]]:
+        yield from groups
+
+    monkeypatch.setattr(sf, "load_list", fake_list)
+    monkeypatch.setattr(sf, "load_facts", fake_facts)
+
+
+def test_computed_facts_route_amortization_and_period_facts_differently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reports = [
+        dep(["2019-01-01", "2019-12-31"], 364, 100.0, "10-K", "2020-02-20"),
+        dep(["2019-01-01", "2019-03-31"], 89, 2.0, "10-Q", "2020-05-10"),
+        dep(["2020-01-01", "2020-03-31"], 90, 4.0, "10-Q", "2020-05-10"),
+        sec_fact(NET_INCOME, ["2019-01-01", "2019-12-31"], 364, 40.0, "10-K", "2020-02-20"),
+        sec_fact(NET_INCOME, ["2020-01-01", "2020-03-31"], 90, 5.0, "10-Q", "2020-05-10"),
+    ]
+    patch_fundamental_loaders(monkeypatch, [asset("AAA", "c1")], [("c1", reports)])
+    seen: list[tuple[list[QuarterPoint], SeriesDict]] = []
+
+    def strategy(quarters: list[QuarterPoint], annual: SeriesDict) -> list[Point]:
+        seen.append((quarters, annual))
+        return [(1.0, dt.datetime(2020, 5, 10))]
+
+    result = sf.get_computed_facts(
+        make_market(["2020-03-01", "2020-06-01", "2020-09-01"], ["AAA"]),
+        ["ind"],
+        "ltm",
+        identity_builder([DEP, NET_INCOME]),
+        build_period_strategy=strategy,
+    )
+    assert [(pairs(points), annual) for points, annual in seen] == [
+        ([(10.0, "2020-02-20"), (5.0, "2020-05-10")], {"2020-02-20": 40.0})
+    ]
+    assert_cell(result, "AAA", DEP, [100.0, 102.0, NAN])
+    assert_cell(result, "AAA", NET_INCOME, [NAN, 1.0, NAN])
+
+
 # secgov_fundamental.load_indicators_for
 
 
 def patch_computed_facts(
     monkeypatch: pytest.MonkeyPatch, fields: list[str], value: float
-) -> list[tuple[list[str] | None, str, dict[str, IndicatorSpec] | None]]:
-    calls: list[tuple[list[str] | None, str, dict[str, IndicatorSpec] | None]] = []
+) -> list[tuple[list[str] | None, str, dict[str, sf.IndicatorSpec] | None]]:
+    calls: list[tuple[list[str] | None, str, dict[str, sf.IndicatorSpec] | None]] = []
 
     def fake(
         data: xr.DataArray,
         names: list[str] | None = None,
         period: str = "ltm",
-        builders: dict[str, IndicatorSpec] | None = None,
+        builders: dict[str, sf.IndicatorSpec] | None = None,
     ) -> xr.DataArray:
         calls.append((names, period, builders))
         computed = sf.initialize_fundamental_data(data, fields)
@@ -665,3 +970,125 @@ def test_load_indicators_for_defaults_to_all_indicators(monkeypatch: pytest.Monk
     assert calls[0][0] == sf.get_all_indicator_names()
     assert calls[0][2] == sf.GLOBAL_INDICATORS
     assert list(result.field.values) == sf.get_all_indicator_names()
+
+
+# QuarterHistory windows not pinned by test_fundamental_mutation_gaps
+
+
+def test_entries_outside_every_window_do_not_stop_the_scan() -> None:
+    assert prev([quarter(300, 5.0), quarter(0, 8.0)]) == pytest.approx(26.0)
+
+
+def test_zero_valued_third_quarter_counts_as_zero_in_the_second_quarter_branch() -> None:
+    assert prev([quarter(150, 0.0), quarter(50, 11.0)], val=100.0) == pytest.approx(44.5)
+
+
+# Behaviour of the old code kept by the port (review R1-R5)
+
+
+@pytest.mark.parametrize("tail", [pd.Timedelta(days=30), np.timedelta64(30, "D")])
+def test_load_forms_takes_pandas_and_numpy_timedelta_tail(
+    monkeypatch: pytest.MonkeyPatch, tail: object
+) -> None:
+    bodies: list[dict[str, object]] = []
+
+    def fake_request(uri: str, data: bytes | None) -> bytes:
+        assert data is not None
+        bodies.append(json.loads(data))
+        return b"[]"
+
+    monkeypatch.setattr(sg, "request_with_retry", fake_request)
+    monkeypatch.setattr(sg, "track_event", lambda event: None)
+    assert list(sg.load_forms(["c1"], max_date="2020-03-31", tail=tail)) == []
+    assert bodies[0]["min_date"] == "2020-03-01"
+
+
+def test_load_indicators_for_fills_every_copy_of_a_repeated_indicator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    patch_computed_facts(monkeypatch, [FACT_X], 5.0)
+
+    def only_second_day(data: xr.DataArray) -> xr.DataArray:
+        values = data.sel(field=FACT_X)
+        return values.where(values.time == values.time[1])
+
+    builders: dict[str, sf.IndicatorSpec] = {"ind": {"facts": [FACT_X], "build": only_second_day}}
+    result = sf.load_indicators_for(make_market(TIMES, ["AAA"]), ["ind", "ind"], "ltm", builders)
+    assert list(result.field.values) == ["ind", "ind"]
+    for position in range(2):
+        np.testing.assert_array_equal(
+            result.isel(field=position).sel(asset="AAA").values, [NAN, 5.0, 5.0, 5.0]
+        )
+
+
+def test_dates_without_zero_padding_are_read() -> None:
+    fact = sec_fact(FACT_X, "2020-1-31", None, 1.0, "10-Q", "2020-2-5")
+    assert IndicatorUtils.get_filtered([fact], [FACT_X]) == [fact]
+    instant = InstantIndicatorBuilder("x", [FACT_X], True).build_series_dict([dict(fact)])
+    assert instant == {"2020-02-05": 1.0, "2021-02-19": 0}
+    quarter = sec_fact(FACT_X, ["2019-1-1", "2019-3-31"], 89, 100.0, "10-Q", "2019-5-10")
+    year = sec_fact(FACT_X, ["2019-1-1", "2019-12-31"], 364, 470.0, "10-K", "2020-2-14")
+    quarters = period_builder("qf").build_series_dict([quarter, year])
+    assert quarters == {
+        "2020-2-14": pytest.approx(470.0 - (470.0 - 300.0) / 3.0),
+        "2019-5-10": 100.0,
+    }
+
+
+def test_computed_facts_place_a_report_date_without_zero_padding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report = sec_fact(NET_INCOME, ["2020-1-1", "2020-3-31"], 90, 5.0, "10-Q", "2020-5-10")
+    patch_fundamental_loaders(monkeypatch, [asset("AAA", "c1")], [("c1", [report])])
+    market = make_market(["2020-03-01", "2020-06-01", "2020-09-01"], ["AAA"])
+    result = sf.get_computed_facts(market, ["ind"], "qf", identity_builder([NET_INCOME]))
+    assert_cell(result, "AAA", NET_INCOME, [NAN, 5.0, NAN])
+
+
+def test_load_indicators_reads_dates_without_zero_padding(monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_indicator_dicts(monkeypatch, [("c1", {"f1": {"2020-1-4": 5.0}})])
+    result = load_indicators([asset("AAA", "c1")], make_market(LOAD_TIMES, ["AAA"]).time)
+    assert result is not None
+    assert_cell(result, "AAA", "f1", [NAN, 5.0, 5.0])
+
+
+def test_load_indicators_rejects_repeated_dates(monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_indicator_dicts(monkeypatch, [("c1", {"f1": {"2020-01-04": 5.0}})])
+    times = make_market(["2020-01-03", "2020-01-06", "2020-01-06"], ["AAA"]).time
+    with pytest.raises(ValueError, match="duplicate"):
+        load_indicators([asset("AAA", "c1")], times)
+
+
+def test_ltm_and_gap_strategies_return_lists_as_before() -> None:
+    quarters: list[QuarterPoint] = [
+        (1.0, "2020-01-10"),
+        (2.0, "2020-02-20"),
+        (3.0, "2020-04-01"),
+        (4.0, "2020-05-15"),
+    ]
+    points = IndicatorUtils.build_ltm_with_remove_gaps(quarters, {"2019-12-31": 7.0})
+    assert points == [
+        [7.0, dt.datetime(2019, 12, 31)],
+        [10.0, dt.datetime(2020, 5, 15)],
+        [0, dt.datetime(2021, 5, 30)],
+    ]
+    assert type(points[1][0]) is np.float64
+    filled = IndicatorUtils.build_series_fill_gaps([(1.0, at(0)), (2.0, at(730))])
+    assert filled == [(1.0, at(0)), [0, at(380)], (2.0, at(730)), [0, at(1110)]]
+
+
+def test_custom_ltm_strategy_gets_mutable_quarter_points() -> None:
+    seen: list[list[QuarterPoint]] = []
+
+    def strategy(points: list[QuarterPoint], annual: SeriesDict) -> list[Point]:
+        seen.append(points)
+        for point in points:
+            point[0] = 1.0
+        return []
+
+    facts = [
+        sec_fact(FACT_X, ["2019-01-01", "2019-03-31"], 89, 100.0, "10-Q", "2019-05-10"),
+        sec_fact(FACT_X, ["2019-04-01", "2019-06-30"], 90, 110.0, "10-Q", "2019-08-09"),
+    ]
+    PeriodIndicatorBuilder("x", [FACT_X], True, "ltm", strategy).build_series_dict(facts)
+    assert seen == [[[1.0, "2019-05-10"], [1.0, "2019-08-09"]]]
