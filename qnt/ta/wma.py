@@ -61,7 +61,12 @@ def vwma_np_1d(price: np.ndarray, volume: np.ndarray, periods:int) -> np.ndarray
             volume_tail[idx] = volume[i]
             not_nan_cnt += 1
             if not_nan_cnt >= periods:
-                result[i] = (price_tail * volume_tail).sum() / volume_tail.sum()
+                pv_sum = 0.0
+                v_sum = 0.0
+                for k in range(periods):
+                    pv_sum += price_tail[k] * volume_tail[k]
+                    v_sum += volume_tail[k]
+                result[i] = pv_sum / v_sum
     return result
 
 
@@ -83,11 +88,11 @@ def wma(series: nda.NdType, weights: tp.Union[tp.List[float], np.ndarray] = None
     return nda.nd_universal_adapter(wma_np_1d, (series,), (weights,))
 
 
-def lwma(series: nda.NdType, periods: int = 20):
+def lwma(series: nda.NdType, periods: int = 20) -> nda.NdType:
     return nda.nd_universal_adapter(lwma_np_1d, (series,), (periods,))
 
 
-def vwma(price: nda.NdType, volume: nda.NdType, periods: int = 20):
+def vwma(price: nda.NdType, volume: nda.NdType, periods: int = 20) -> nda.NdType:
     return nda.nd_universal_adapter(vwma_np_1d, (price, volume), (periods,))
 
 

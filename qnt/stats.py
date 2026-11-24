@@ -12,6 +12,7 @@ import numba
 import sys, os
 from qnt.output import normalize
 from collections.abc import Hashable
+from typing import Literal
 import numpy.typing as npt
 
 EPS = 10 ** -7
@@ -50,9 +51,9 @@ def calc_slippage(data: xr.DataArray, period_days: int = 14, fract: float | None
     return dd * fract
 
 
-def calc_relative_return(data, portfolio_history,
-                         slippage_factor=None, roll_slippage_factor=None,
-                         per_asset=False, points_per_year=None):
+def calc_relative_return(data: xr.DataArray, portfolio_history: xr.DataArray,
+                         slippage_factor: float | None = None, roll_slippage_factor: float | None = None,
+                         per_asset: bool = False, points_per_year: int | None = None) -> xr.DataArray:
     if slippage_factor is None:
         slippage_factor = get_default_slippage(data)
 
@@ -64,7 +65,14 @@ def calc_relative_return(data, portfolio_history,
     min_time = target_weights.coords[ds.TIME].min()
 
     slippage = calc_slippage(data, 14, slippage_factor, points_per_year=points_per_year)
-    roll_slippage = calc_slippage(data, 14, roll_slippage_factor, points_per_year=points_per_year)
+    # the same factor gives the same slippage: the same object, or two scalars of one type with the same bytes
+    # (an array factor per asset is computed as before; -0.0 and 0.0 are not the same)
+    if roll_slippage_factor is slippage_factor or (
+            type(roll_slippage_factor) is type(slippage_factor) and np.isscalar(slippage_factor)
+            and np.asarray(roll_slippage_factor).tobytes() == np.asarray(slippage_factor).tobytes()):
+        roll_slippage = slippage
+    else:
+        roll_slippage = calc_slippage(data, 14, roll_slippage_factor, points_per_year=points_per_year)
 
     data, target_weights, slippage, roll_slippage = arrange_data(data, target_weights, per_asset, slippage,
                                                                  roll_slippage)
@@ -117,7 +125,11 @@ def calc_relative_return(data, portfolio_history,
 
 
 @numba.njit
-def calc_relative_return_np_per_asset(WEIGHT, UNLOCKED, OPEN, CLOSE, SLIPPAGE, DIVS, ROLL, ROLL_SLIPPAGE):
+def calc_relative_return_np_per_asset(WEIGHT: npt.NDArray[np.float64], UNLOCKED: npt.NDArray[np.bool_],
+                                      OPEN: npt.NDArray[np.float64], CLOSE: npt.NDArray[np.float64],
+                                      SLIPPAGE: npt.NDArray[np.float64], DIVS: npt.NDArray[np.float64],
+                                      ROLL: npt.NDArray[np.float64] | None,
+                                      ROLL_SLIPPAGE: npt.NDArray[np.float64] | None) -> npt.NDArray[np.float64]:
     shares_count = np.zeros(WEIGHT.shape)
 
     equity_before_buy = np.zeros(WEIGHT.shape)
@@ -174,7 +186,11 @@ def calc_relative_return_np_per_asset(WEIGHT, UNLOCKED, OPEN, CLOSE, SLIPPAGE, D
 
 
 @numba.njit
-def calc_relative_return_np(WEIGHT, UNLOCKED, OPEN, CLOSE, SLIPPAGE, DIVS, ROLL, ROLL_SLIPPAGE):
+def calc_relative_return_np(WEIGHT: npt.NDArray[np.float64], UNLOCKED: npt.NDArray[np.bool_],
+                            OPEN: npt.NDArray[np.float64], CLOSE: npt.NDArray[np.float64],
+                            SLIPPAGE: npt.NDArray[np.float64], DIVS: npt.NDArray[np.float64],
+                            ROLL: npt.NDArray[np.float64] | None,
+                            ROLL_SLIPPAGE: npt.NDArray[np.float64] | None) -> npt.NDArray[np.float64]:
     shares_count = np.zeros(WEIGHT.shape)
 
     equity_before_buy = np.zeros(WEIGHT.shape[0])
@@ -241,8 +257,16 @@ def arrange_data(data: xr.DataArray, target_weights: xr.DataArray, per_asset: bo
     :param additional_series:
     :return:
     """
-    data = data.dropna(ds.ASSET, how='all').dropna(ds.TIME, how='all')
-    target_weights, data = xr.align(target_weights, data, join='right')
+    plain = _is_plain_input(data, target_weights)
+    if plain:
+        if _has_empty_labels(data):
+            data = data.dropna(ds.ASSET, how='all').dropna(ds.TIME, how='all')
+        # copy=False is safe only because the result always goes through _c_ordered below,
+        # which copies the data and non-index coords; otherwise the output would share memory
+        target_weights, data = xr.align(target_weights, data, join='right', copy=False)
+    else:
+        data = data.dropna(ds.ASSET, how='all').dropna(ds.TIME, how='all')
+        target_weights, data = xr.align(target_weights, data, join='right')
     ra1 = []
     for a in additional_series:
         a, _ = xr.align(a, data, join='right')
@@ -254,11 +278,15 @@ def arrange_data(data: xr.DataArray, target_weights: xr.DataArray, per_asset: bo
     assets = data.coords[ds.ASSET].values
     assets = np.sort(assets)
 
-    adjusted_data = data.transpose(ds.FIELD, ds.TIME, ds.ASSET)
-    adjusted_data = adjusted_data.loc[:, time_series, assets]
+    if plain:
+        adjusted_data = _c_ordered(data.transpose(ds.FIELD, ds.TIME, ds.ASSET))
+        target_weights = _c_ordered(target_weights.transpose(ds.TIME, ds.ASSET))
+    else:
+        adjusted_data = data.transpose(ds.FIELD, ds.TIME, ds.ASSET)
+        adjusted_data = adjusted_data.loc[:, time_series, assets]
 
-    target_weights = target_weights.transpose(ds.TIME, ds.ASSET)
-    target_weights = target_weights.loc[time_series, assets]
+        target_weights = target_weights.transpose(ds.TIME, ds.ASSET)
+        target_weights = target_weights.loc[time_series, assets]
     target_weights = normalize(target_weights, per_asset)
 
     ra2 = []
@@ -271,6 +299,81 @@ def arrange_data(data: xr.DataArray, target_weights: xr.DataArray, per_asset: bo
     target_weights = target_weights.drop_vars(ds.FIELD, errors='ignore')
 
     return (adjusted_data, target_weights, *ra2)
+
+
+def _has_empty_labels(data: xr.DataArray) -> bool:
+    """True if dropna(how="all") along asset or time would drop anything (or fail).
+
+    Also True when asset or time is not a dimension, so the caller takes the old path and
+    gets the same error as before.
+    """
+    valid = data.notnull()
+    for dim in (ds.ASSET, ds.TIME):
+        if dim not in data.dims:
+            return True
+        if not valid.any([name for name in data.dims if name != dim]).all():
+            return True
+    return False
+
+
+def _is_plain_input(data: xr.DataArray, target_weights: xr.DataArray) -> bool:
+    """True only for the ordinary layout for which the fast path is exactly equivalent.
+
+    data is (field, time, asset) and target_weights is (time, asset); only the dimension
+    indexes exist; time is a tz-naive datetime64[ns] DatetimeIndex and asset a plain Index;
+    data time and asset labels are unique and strictly increasing.
+    """
+    if set(data.dims) != {ds.FIELD, ds.TIME, ds.ASSET} or len(data.dims) != 3:
+        return False
+    if set(target_weights.dims) != {ds.TIME, ds.ASSET} or len(target_weights.dims) != 2:
+        return False
+    for arr in (data, target_weights):
+        if set(arr.xindexes) != set(arr.dims):
+            return False
+        if _index_kind(arr, ds.TIME) != "naive_ns" or _index_kind(arr, ds.ASSET) != "plain":
+            return False
+    return _index_is_unique_ascending(data, ds.TIME) and _index_is_unique_ascending(data, ds.ASSET)
+
+
+def _index_kind(arr: xr.DataArray, name: Hashable) -> Literal["naive_ns", "plain", "other"]:
+    """Exact pandas type of the index along name: tz-naive datetime64[ns], plain Index, other."""
+    idx = arr.coords[name].to_index()
+    if type(idx) is pd.DatetimeIndex:
+        naive_ns = idx.tz is None and arr.coords[name].values.dtype == np.dtype("datetime64[ns]")
+        return "naive_ns" if naive_ns else "other"
+    return "plain" if type(idx) is pd.Index else "other"
+
+
+def _index_is_unique_ascending(arr: xr.DataArray, name: Hashable) -> bool:
+    """True if the labels along name are unique and strictly increasing."""
+    # a fresh index: asking the array's own index caches the answer on it, and pandas then
+    # slices a descending index differently
+    idx = pd.Index(np.asarray(arr.coords[name].to_index()))
+    return bool(idx.is_unique and idx.is_monotonic_increasing)
+
+
+def _c_ordered(arr: xr.DataArray) -> xr.DataArray:
+    """C-contiguous copy of arr with its labels unchanged.
+
+    Equals arr.loc[all labels in sorted order] only when every dimension index is unique and
+    already in ascending order (see _is_plain_input); non-index coordinates are deep-copied so
+    the result shares no memory with arr.
+    """
+    coords = {
+        name: (var if name in arr.dims else var.copy(deep=True))
+        for name, var in arr.coords.items()
+    }
+    # .loc rebuilds the time index from positions, which drops its freq
+    coords[ds.TIME] = coords[ds.TIME].isel({ds.TIME: np.arange(arr.sizes[ds.TIME])})
+    result = xr.DataArray(
+        np.array(arr.values, order="C"),
+        coords=coords,
+        dims=arr.dims,
+        name=arr.name,
+        attrs=arr.attrs,
+    )
+    result.encoding = arr.encoding
+    return result
 
 
 def calc_equity(relative_return: xr.DataArray) -> xr.DataArray:
@@ -354,7 +457,7 @@ def calc_sharpe_ratio_annualized(relative_return: xr.DataArray, max_periods: int
     return sr
 
 
-def calc_mean_return(relative_return, max_periods=None, min_periods=1, points_per_year=None):
+def calc_mean_return(relative_return: xr.DataArray, max_periods: int | None = None, min_periods: int = 1, points_per_year: int | None = None) -> xr.DataArray:
     """
     :param relative_return: daily return
     :param max_periods: maximal number of days
@@ -372,7 +475,7 @@ def calc_mean_return(relative_return, max_periods=None, min_periods=1, points_pe
                                             min_periods=min_periods).mean(skipna=True)) - 1
 
 
-def calc_mean_return_annualized(relative_return, max_periods=None, min_periods=1, points_per_year=None):
+def calc_mean_return_annualized(relative_return: xr.DataArray, max_periods: int | None = None, min_periods: int = 1, points_per_year: int | None = None) -> xr.DataArray:
     """
     :param relative_return: daily return
     :param min_periods: minimal number of days
@@ -580,6 +683,10 @@ def calc_holding_log_np_nb(weights: np.ndarray) -> np.ndarray:  # , equity: np.n
 
 def calc_non_liquid(data: xr.DataArray, portfolio_history: xr.DataArray) -> xr.DataArray:
     (adj_data, adj_ph) = arrange_data(data, portfolio_history, False)
+    return _non_liquid_from_arranged(adj_data, adj_ph)
+
+
+def _non_liquid_from_arranged(adj_data: xr.DataArray, adj_ph: xr.DataArray) -> xr.DataArray:
     if f.IS_LIQUID in adj_data.coords[ds.FIELD]:
         non_liquid = adj_ph.where(adj_data.loc[f.IS_LIQUID] == 0)
     else:
@@ -590,10 +697,21 @@ def calc_non_liquid(data: xr.DataArray, portfolio_history: xr.DataArray) -> xr.D
     return non_liquid
 
 
-def find_missed_dates(output, data):
+def find_missed_dates(output: xr.DataArray, data: xr.DataArray) -> npt.NDArray[np.datetime64]:
     out_ts = np.sort(output.coords[ds.TIME].values)
 
     min_out_ts = min(out_ts)
+
+    if _is_plain_for_missed_dates(data):
+        tradable_field = f.IS_LIQUID if f.IS_LIQUID in data.coords[ds.FIELD] else f.CLOSE
+        # a bar counts if any of its values survives the liquidity mask; boolean masks
+        # avoid building masked float copies of the whole data
+        tradable = data.notnull() & (data.sel({ds.FIELD: tradable_field}) > 0)
+        has_data = tradable.any([dim for dim in data.dims if dim != ds.TIME])
+        # .values computes a lazy (dask) mask; indexing the labels directly also works for
+        # label dtypes that where() cannot fill (period)
+        keep = (has_data & (data.time >= min_out_ts)).values
+        return np.setdiff1d(np.sort(data.coords[ds.TIME].values[keep]), out_ts)
 
     data_ts = data.where(data.time >= min_out_ts)
     if f.IS_LIQUID in data.coords[ds.FIELD]:
@@ -604,6 +722,18 @@ def find_missed_dates(output, data):
     data_ts = np.sort(data_ts.values)
     missed = np.setdiff1d(data_ts, out_ts)
     return missed
+
+
+def _is_plain_for_missed_dates(data: xr.DataArray) -> bool:
+    """True if data is (field, time, asset), time and field labels are unique, and it has a close or is_liquid field."""
+    if set(data.dims) != {ds.FIELD, ds.TIME, ds.ASSET} or len(data.dims) != 3:
+        return False
+    # fresh indexes: asking the array's own index caches the answer on it, and pandas then
+    # slices a descending index differently
+    if set(data.xindexes) != set(data.dims) or not bool(pd.Index(np.asarray(data.coords[ds.TIME].to_index())).is_unique):
+        return False
+    fields = data.coords[ds.FIELD]
+    return bool(pd.Index(np.asarray(data.coords[ds.FIELD].to_index())).is_unique) and (f.IS_LIQUID in fields or f.CLOSE in fields)
 
 
 def calc_avg_points_per_year(data: xr.DataArray) -> int:
@@ -753,7 +883,8 @@ def calc_stat(data: xr.DataArray, portfolio_history: xr.DataArray,
 
     portfolio_history = output_normalize(portfolio_history, per_asset)
 
-    non_liquid = calc_non_liquid(data, portfolio_history)
+    adj_data, adj_ph = arrange_data(data, portfolio_history, False)
+    non_liquid = _non_liquid_from_arranged(adj_data, adj_ph)
     if len(non_liquid.coords[ds.TIME]) > 0:
         log_err("WARNING: Strategy trades non-liquid assets.")
 
@@ -776,7 +907,8 @@ def calc_stat(data: xr.DataArray, portfolio_history: xr.DataArray,
         MR = calc_mean_return_annualized(RR, max_periods=max_periods, min_periods=min_periods,
                                          points_per_year=points_per_year)
 
-    adj_data, adj_ph = arrange_data(data, portfolio_history, per_asset)
+    if per_asset:
+        adj_data, adj_ph = arrange_data(data, portfolio_history, per_asset)
     B = calc_bias(adj_ph, per_asset)
     I = calc_instruments(adj_ph, per_asset)
     T = calc_avg_turnover(adj_ph, E, adj_data,
@@ -946,7 +1078,7 @@ def check_correlation(portfolio_history: xr.DataArray, data: xr.DataArray, print
 print_correlation = check_correlation
 
 
-def calc_correlation(relative_returns, suppress_exception=True, competition_type=None):
+def calc_correlation(relative_returns: xr.DataArray, suppress_exception: bool = True, competition_type: Hashable | None = None) -> list[dict]:
     try:
         if "SUBMISSION_ID" in os.environ and os.environ["SUBMISSION_ID"] != "":
             log_info("correlation check disabled")

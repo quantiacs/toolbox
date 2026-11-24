@@ -1410,6 +1410,50 @@ def test_find_missed_dates_is_empty_when_nothing_tradable_remains() -> None:
     assert qnstats.find_missed_dates(output_on(book, [7]), book).size == 0
 
 
+def test_find_missed_dates_accepts_period_days() -> None:
+    book = missed_book(False, True)
+    days = pd.PeriodIndex(book.coords["time"].values, freq="D")
+    book = book.assign_coords(time=days)
+
+    missed = qnstats.find_missed_dates(output_on(book, [0, 4]), book)
+
+    assert list(missed) == list(days[[2, 5, 7]])
+
+
+@pytest.mark.parametrize("use_liquid", [True, False])
+def test_find_missed_dates_accepts_lazy_data(use_liquid: bool) -> None:
+    pytest.importorskip("dask")
+    book = missed_book(use_liquid, True)
+
+    missed = qnstats.find_missed_dates(output_on(book, [0, 4]), book.chunk({"time": 3}))
+
+    assert_array_equal(missed, book.coords["time"].values[[2, 5, 7]])
+
+
+def test_is_plain_for_missed_dates_layout_table() -> None:
+    base = missed_book(False, True)
+    assert qnstats._is_plain_for_missed_dates(base)
+    assert qnstats._is_plain_for_missed_dates(base.transpose("asset", "time", "field"))
+    assert qnstats._is_plain_for_missed_dates(missed_book(True, True))
+    only_liquid = missed_book(True, True).sel(field=["is_liquid"])
+    assert qnstats._is_plain_for_missed_dates(only_liquid)
+    assert qnstats._is_plain_for_missed_dates(base.sel(field=["close"]))
+    assert not qnstats._is_plain_for_missed_dates(base.sel(field=["open"]))
+    assert not qnstats._is_plain_for_missed_dates(missed_book(False, False))
+    duplicate_time = xr.concat([base, base.isel(time=[0])], "time")
+    assert not qnstats._is_plain_for_missed_dates(duplicate_time)
+    duplicate_asset = xr.concat([base, base.isel(asset=[0])], "asset")
+    assert qnstats._is_plain_for_missed_dates(duplicate_asset)
+    assert not qnstats._is_plain_for_missed_dates(base.isel(asset=0))
+    assert not qnstats._is_plain_for_missed_dates(base.sel(field="close"))
+    assert not qnstats._is_plain_for_missed_dates(base.expand_dims(extra=2))
+    assert not qnstats._is_plain_for_missed_dates(base.drop_indexes("asset"))
+    assert not qnstats._is_plain_for_missed_dates(base.drop_indexes("time"))
+    assert not qnstats._is_plain_for_missed_dates(base.drop_indexes("field"))
+    renamed = base.rename({"asset": "ticker"})
+    assert not qnstats._is_plain_for_missed_dates(renamed)
+
+
 # ---------------------------------------------------------------------------------------------
 # layout checks of arrange_data and the liquidity helpers
 # ---------------------------------------------------------------------------------------------
@@ -1418,6 +1462,111 @@ def test_find_missed_dates_is_empty_when_nothing_tradable_remains() -> None:
 def plain_data_and_weights() -> tuple[xr.DataArray, xr.DataArray]:
     data = make_data(n_assets=3, n_days=6, name=dynamic("stocks"), seed=2)
     return data, make_weights(data, seed=1)
+
+
+def rebuilt(arr: xr.DataArray, **coords: object) -> xr.DataArray:
+    all_coords: dict[Hashable, object] = {name: arr.coords[name].values for name in arr.dims}
+    all_coords.update(coords)
+    return xr.DataArray(arr.values, dims=arr.dims, coords=all_coords)
+
+
+def test_is_plain_input_accepts_the_ordinary_layout_only() -> None:
+    data, weights = plain_data_and_weights()
+    assert qnstats._is_plain_input(data, weights)
+    assert qnstats._is_plain_input(data.transpose("asset", "field", "time"), weights.T)
+
+    assert not qnstats._is_plain_input(data.isel(field=0), weights)
+    assert not qnstats._is_plain_input(data.expand_dims(extra=2), weights)
+    assert not qnstats._is_plain_input(data, weights.isel(asset=0))
+    assert not qnstats._is_plain_input(data, weights.expand_dims(extra=2))
+    assert not qnstats._is_plain_input(data.drop_indexes("asset"), weights)
+    assert not qnstats._is_plain_input(data, weights.drop_indexes("time"))
+
+    zone = pd.DatetimeIndex(data.coords["time"].values).tz_localize("UTC")
+    assert not qnstats._is_plain_input(rebuilt(data, time=zone), weights)
+    assert not qnstats._is_plain_input(data, rebuilt(weights, time=zone))
+
+    reverse_time = data.isel(time=slice(None, None, -1))
+    reverse_assets = data.isel(asset=slice(None, None, -1))
+    assert not qnstats._is_plain_input(reverse_time, weights)
+    assert not qnstats._is_plain_input(reverse_assets, weights)
+    duplicated = xr.concat([data, data.isel(time=[0])], "time")
+    assert not qnstats._is_plain_input(duplicated, weights)
+    duplicated_assets = xr.concat([data, data.isel(asset=[0])], "asset")
+    assert not qnstats._is_plain_input(duplicated_assets, weights)
+
+
+def test_has_empty_labels_detects_missing_dims_and_all_nan_labels() -> None:
+    data, _ = plain_data_and_weights()
+    assert not qnstats._has_empty_labels(data)
+    assert qnstats._has_empty_labels(data.isel(asset=0))
+    assert qnstats._has_empty_labels(data.isel(time=0))
+    no_asset = data.copy(deep=True)
+    no_asset[:, :, 1] = np.nan
+    assert qnstats._has_empty_labels(no_asset)
+    no_day = data.copy(deep=True)
+    no_day[2] = np.nan
+    assert qnstats._has_empty_labels(no_day)
+    partly = data.copy(deep=True)
+    partly[0, 0, 0] = np.nan
+    partly[:, :, 1] = np.nan
+    partly[:, 1, 1] = 1.0
+    assert not qnstats._has_empty_labels(partly)
+
+
+# ---------------------------------------------------------------------------------------------
+# the fast paths give the result of the plain code for unusual inputs
+# ---------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["ndarray", "dataarray", "dataarray_default_roll"])
+def test_relative_return_accepts_a_slippage_factor_per_asset(kind: str) -> None:
+    data = make_data(n_assets=3, n_days=40, name=dynamic("stocks"), seed=3)
+    weights = qnout.normalize(make_weights(data, seed=4))
+    per_asset: npt.NDArray[np.float64] | xr.DataArray = np.full(3, 0.05)
+    if kind != "ndarray":
+        per_asset = xr.DataArray(per_asset, dims=["asset"], coords={"asset": data.coords["asset"].values})
+    roll = None if kind == "dataarray_default_roll" else per_asset.copy()
+    expected = qnstats.calc_relative_return(data, weights, 0.05, 0.05)
+    actual = qnstats.calc_relative_return(data, weights, per_asset, roll)
+    assert_array_equal(actual.values, expected.values)
+
+
+def weights_on(times: object, assets: Sequence[str] = ("a", "b")) -> xr.DataArray:
+    values = np.arange(1.0, 1.0 + 2 * len(assets)).reshape(2, len(assets))
+    return xr.DataArray(values, dims=["time", "asset"], coords={"time": times, "asset": list(assets)})
+
+
+def test_normalize_orders_string_days_as_strings() -> None:
+    result = qnout.normalize(weights_on(["2021-1-9", "2021-1-10"]))
+    assert list(result.coords["time"].values) == ["2021-1-10", "2021-1-9"]
+    assert_allclose(result.values, [[3 / 7, 4 / 7], [1 / 3, 2 / 3]], rtol=1e-15)
+
+
+@pytest.mark.parametrize(
+    "times",
+    [["b", "a"], ["a", "b"], np.array([2, 1], dtype="timedelta64[D]"), np.array([1, 2], dtype="timedelta64[s]")],
+)
+def test_normalize_sorts_labels_that_are_not_dates(times: object) -> None:
+    result = qnout.normalize(weights_on(times))
+    assert_array_equal(result.coords["time"].values, np.sort(np.asarray(times)))
+
+
+def test_normalize_keeps_the_error_on_timezone_aware_days() -> None:
+    with pytest.raises(KeyError):
+        qnout.normalize(weights_on(pd.date_range("2021-01-01", periods=2, tz="UTC")))
+
+
+def test_normalize_drops_the_frequency_of_sorted_days() -> None:
+    result = qnout.normalize(weights_on(pd.date_range("2021-01-01", periods=2, freq="D")))
+    assert result.indexes["time"].freq is None
+
+
+def test_normalize_does_not_share_coordinates_with_the_input() -> None:
+    weights = weights_on(pd.date_range("2021-01-01", periods=2)).assign_coords(dow=("time", [4, 5]))
+    result = qnout.normalize(weights)
+    assert not np.shares_memory(result.coords["dow"].values, weights.coords["dow"].values)
+    assert not np.shares_memory(result.values, weights.values)
 
 
 def test_arrange_data_drops_empty_labels_but_keeps_requested_order() -> None:

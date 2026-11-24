@@ -1,13 +1,15 @@
 import numpy as np
+import numpy.typing as npt
 import xarray as xr
 import pandas as pd
+import datetime
 import gzip
 
 from qnt.log import log_info, log_err, Settings as LogSettings
 from collections.abc import Hashable
 
 
-def normalize(output, per_asset=False):
+def normalize(output: xr.DataArray, per_asset: bool = False) -> xr.DataArray:
     from qnt.data.common import ds
     output = output.where(np.isfinite(output)).fillna(0)
     if ds.TIME in output.dims:
@@ -269,7 +271,7 @@ def check(output: xr.DataArray, data: xr.DataArray, kind: Hashable | None = None
         log_err(e)
 
 
-def calc_sharpe_ratio_for_check(data, output, kind=None, check_dates=True):
+def calc_sharpe_ratio_for_check(data: xr.DataArray, output: xr.DataArray, kind: Hashable | None = None, check_dates: bool = True) -> npt.NDArray[np.float64]:
     """
     Calculates sharpe ratio for check according to the rules
     :param data:
@@ -312,7 +314,7 @@ def calc_sharpe_ratio_for_check(data, output, kind=None, check_dates=True):
     return sr
 
 
-def write(output):
+def write(output: xr.DataArray) -> None:
     """
     writes output in the file for submission
     :param output: xarray with daily weights
@@ -331,7 +333,7 @@ def write(output):
     track_event("OUTPUT_WRITE")
 
 
-def align(output, time_coord, start=None, end=None):
+def align(output: xr.DataArray, time_coord: xr.DataArray, start: datetime.date | np.datetime64 | str | None = None, end: datetime.date | np.datetime64 | str | None = None) -> xr.DataArray:
     """
     Normalizes, aligns the output with the data and cut the piece.
     It is necessary for precise Sharpe ratio calculation.
