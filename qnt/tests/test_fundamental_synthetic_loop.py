@@ -308,7 +308,7 @@ def test_default_indicator_names_use_all_indicators(monkeypatch: pytest.MonkeyPa
     install(monkeypatch, sc, [FACT_A])
     result = sf.get_computed_facts(make_market(TIMES, ASSETS))
     expected = {fact for spec in sf.GLOBAL_INDICATORS.values() for fact in spec["facts"]}
-    assert set(result.field.values) == expected
+    assert set(result.field.values) == expected | {sf.SHARES_PERIOD_FIELD}
 
 
 def test_invalid_time_period_raises() -> None:

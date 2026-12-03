@@ -964,12 +964,169 @@ def test_load_indicators_for_builds_the_requested_indicators_and_fills_forward(
 
 def test_load_indicators_for_defaults_to_all_indicators(monkeypatch: pytest.MonkeyPatch) -> None:
     facts = sorted({fact for spec in sf.GLOBAL_INDICATORS.values() for fact in spec["facts"]})
-    calls = patch_computed_facts(monkeypatch, facts, 5.0)
-    result = sf.load_indicators_for(make_market(TIMES, ["AAA", "BBB"]))
+    calls = patch_computed_facts(monkeypatch, [*facts, sf.SHARES_PERIOD_FIELD], 5.0)
+    market = make_market(TIMES, ["AAA", "BBB"])
+    split_cumprod = xr.ones_like(market).assign_coords(field=["split_cumprod"])
+    result = sf.load_indicators_for(xr.concat([market, split_cumprod], "field"))
     assert len(calls) == 1
     assert calls[0][0] == sf.get_all_indicator_names()
     assert calls[0][2] == sf.GLOBAL_INDICATORS
     assert list(result.field.values) == sf.get_all_indicator_names()
+
+
+PRICE_INDICATORS = [
+    "market_capitalization",
+    "ev",
+    "ev_divide_by_ebitda",
+    "p_divide_by_e",
+    "p_divide_by_bv",
+    "p_divide_by_s",
+    "ev_divide_by_s",
+]
+
+
+def test_load_indicators_for_without_split_cumprod_names_the_field_and_the_price_indicators(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = patch_computed_facts(monkeypatch, [FACT_X], 5.0)
+    market = make_market(TIMES, ["AAA"])
+    expected = "'split_cumprod' for the indicators: " + ", ".join(PRICE_INDICATORS) + "$"
+    with pytest.raises(ValueError, match=expected):
+        sf.load_indicators_for(market)
+    reused: dict[str, sf.IndicatorSpec] = {
+        "cap": {"facts": [FACT_X], "build": sf.build_market_capitalization}
+    }
+    with pytest.raises(ValueError, match="'split_cumprod' for the indicators: cap$"):
+        sf.load_indicators_for(market, ["cap", "cap"], "ltm", reused)
+    assert calls == []
+
+
+def test_load_indicators_for_without_split_cumprod_builds_the_other_indicators(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    names = [name for name in sf.get_all_indicator_names() if name not in PRICE_INDICATORS]
+    specs = [sf.GLOBAL_INDICATORS[name] for name in names]
+    facts = ["us-gaap:Assets", *(fact for spec in specs for fact in spec["facts"])]
+    calls = patch_computed_facts(
+        monkeypatch, list(dict.fromkeys([*facts, sf.SHARES_PERIOD_FIELD])), 5.0
+    )
+    result = sf.load_indicators_for(make_market(TIMES, ["AAA"]), names)
+    assert len(calls) == 1
+    assert list(result.field.values) == names
+    assert_cell(result, "AAA", "assets", [NAN, 5.0, 5.0, 5.0])
+
+
+TIME_ORDER_ERROR = "^the market data must have the dates in ascending order: load the data with forward_order=True$"
+TIME_ORDER_FACTS = [
+    sec_fact("us-gaap:Assets", "2019-12-31", None, 1000.0, "10-K", "2020-01-03"),
+    sec_fact(
+        "dei:EntityCommonStockSharesOutstanding", "2019-12-31", None, 10.0, "10-K", "2020-01-03"
+    ),
+]
+
+
+def market_with_split_cumprod() -> xr.DataArray:
+    market = make_market(TIMES, ["AAA"])
+    split_cumprod = market.copy(data=np.array([[[0.5]], [[0.5]], [[1.0]], [[1.0]]]))
+    return xr.concat([market, split_cumprod.assign_coords(field=["split_cumprod"])], "field")
+
+
+def patch_recorded_loaders(
+    monkeypatch: pytest.MonkeyPatch, groups: list[tuple[str, list[SecFact]]]
+) -> list[str]:
+    calls: list[str] = []
+
+    def fake_list(
+        min_date: object = None, max_date: object = None, tail: object = None, stocks_type: str = ""
+    ) -> list[AssetInfo]:
+        calls.append("load_list")
+        return [asset("AAA", "c1")]
+
+    def fake_facts(
+        ciks: list[str], fact_names: list[str], **kwargs: object
+    ) -> Iterator[tuple[str, list[SecFact]]]:
+        calls.append("load_facts")
+        return iter(groups)
+
+    monkeypatch.setattr(sf, "load_list", fake_list)
+    monkeypatch.setattr(sf, "load_facts", fake_facts)
+    return calls
+
+
+@pytest.mark.parametrize("order", [[3, 2, 1, 0], [1, 3, 0, 2]])
+@pytest.mark.parametrize("name", ["market_capitalization", "assets"])
+@pytest.mark.parametrize("facts", [TIME_ORDER_FACTS, []])
+def test_load_indicators_for_rejects_time_not_in_ascending_order_before_loading(
+    monkeypatch: pytest.MonkeyPatch, order: list[int], name: str, facts: list[SecFact]
+) -> None:
+    calls = patch_recorded_loaders(monkeypatch, [("c1", facts)])
+    with pytest.raises(ValueError, match=TIME_ORDER_ERROR):
+        sf.load_indicators_for(market_with_split_cumprod().isel(time=order), [name])
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("market_capitalization", [NAN, 2020.0, 2040.0, 2060.0]),
+        ("assets", [NAN, 1000.0, 1000.0, 1000.0]),
+    ],
+)
+def test_load_indicators_for_builds_indicators_for_time_in_ascending_order(
+    monkeypatch: pytest.MonkeyPatch, name: str, expected: list[float]
+) -> None:
+    calls = patch_recorded_loaders(monkeypatch, [("c1", TIME_ORDER_FACTS)])
+    result = sf.load_indicators_for(market_with_split_cumprod(), [name])
+    assert calls == ["load_list", "load_facts"]
+    assert_cell(result, "AAA", name, expected)
+
+
+def test_computed_facts_keep_the_shares_day_for_market_capitalization_by_hand(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the fact day is inside the window, after a split; the fact is filed later
+    shares = sec_fact(
+        "dei:EntityCommonStockSharesOutstanding", "2020-01-03", None, 10.0, "10-K", "2020-01-06"
+    )
+    patch_recorded_loaders(monkeypatch, [("c1", [shares])])
+    close = make_market(TIMES, ["AAA"])
+    split_cumprod = close.copy(data=np.array([[[0.25]], [[0.5]], [[1.0]], [[1.0]]]))
+    market = xr.concat([close, split_cumprod.assign_coords(field=["split_cumprod"])], "field")
+    computed = sf.get_computed_facts(market, ["market_capitalization"])
+    fact_day = float(np.datetime64("2020-01-03", "D").astype(np.int64))
+    assert_cell(computed, "AAA", sf.SHARES_PERIOD_FIELD, [NAN, NAN, fact_day, NAN])
+    merged = xr.concat(
+        [computed.ffill("time"), market.sel(field="close"), market.sel(field="split_cumprod")],
+        "field",
+    )
+    by_hand = sf.build_market_capitalization(merged)
+    # 10 shares * close 102, 103 / split_cumprod 0.5 of the fact day
+    expected = [NAN, NAN, 2040.0, 2060.0]
+    np.testing.assert_array_equal(by_hand.sel(asset="AAA").values, np.array(expected))
+    result = sf.load_indicators_for(market, ["market_capitalization"])
+    assert_cell(result, "AAA", "market_capitalization", expected)
+
+
+def test_load_indicators_for_custom_builder_over_ev_without_split_cumprod_names_the_field(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = patch_recorded_loaders(monkeypatch, [("c1", TIME_ORDER_FACTS)])
+
+    def half_ev(data: xr.DataArray) -> xr.DataArray:
+        return sf.build_ev(data) / 2
+
+    facts = [
+        *sf.FACT_GROUPS["debt"],
+        *sf.FACT_GROUPS["cash_equivalents"],
+        *sf.FACT_GROUPS["shares"],
+    ]
+    builders: dict[str, sf.IndicatorSpec] = {"half_ev": {"facts": facts, "build": half_ev}}
+    with pytest.raises(
+        ValueError,
+        match="^fundamental_facts must have the field 'split_cumprod' for the market capitalization$",
+    ):
+        sf.load_indicators_for(make_market(TIMES, ["AAA"]), ["half_ev"], "ltm", builders)
+    assert calls == ["load_list", "load_facts"]
 
 
 # QuarterHistory windows not pinned by test_fundamental_mutation_gaps

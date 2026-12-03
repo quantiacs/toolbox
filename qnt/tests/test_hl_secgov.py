@@ -334,24 +334,35 @@ def test_fundamental_indicators_are_derived_from_facts() -> None:
     assert at("roe", "2021-02-12") == pytest.approx(62.0 / 600.0)
     assert math.isfinite(at("roe", "2021-04-01"))
 
-    partial = qnfund.load_indicators_for(market, ["assets", "market_capitalization"])
-    assert list(partial.coords["field"].values) == ["assets"]
+    # a 2:1 split after the report: the shares of 2020-12-31 are counted before it
+    split_market = stocks_market()
+    before_split = split_market.coords["time"].values < np.datetime64("2021-03-01")
+    split_market.loc[{"field": "split_cumprod"}] = np.where(before_split, 0.5, 1.0)[:, None]
+    partial = qnfund.load_indicators_for(split_market, ["assets", "market_capitalization"])
+    assert list(partial.coords["field"].values) == ["assets", "market_capitalization"]
+    cap = partial.sel(field="market_capitalization", asset="NYS:AAA").to_pandas()
+    close = split_market.sel(field="close", asset="NYS:AAA").to_pandas()
+    for day in ("2021-02-12", "2021-03-15"):
+        assert cap.loc[day] == pytest.approx(12.0 / 0.5 * close.loc[day]), day
 
 
-def test_indicator_registry_is_inconsistent_with_complex_names() -> None:
+@pytest.mark.usefixtures("library")
+def test_market_capitalization_takes_the_shares_day_for_a_split_before_the_filing() -> None:
+    market = stocks_market()
+    before_split = market.coords["time"].values < np.datetime64("2021-01-15")
+    market.loc[{"field": "split_cumprod"}] = np.where(before_split, 0.5, 1.0)[:, None]
+    result = qnfund.load_indicators_for(market, ["market_capitalization"])
+    cap = result.sel(field="market_capitalization", asset="NYS:AAA").to_pandas()
+    close = market.sel(field="close", asset="NYS:AAA").to_pandas()
+    for day in ("2021-02-12", "2021-03-15"):
+        assert cap.loc[day] == pytest.approx(12.0 / 0.5 * close.loc[day]), day
+
+
+def test_indicator_registry_contains_complex_names() -> None:
     everything = qnfund.get_all_indicator_names()
     complex_names = qnfund.get_complex_indicator_names()
     standard = qnfund.get_standard_indicator_names()
-    unregistered = {
-        "market_capitalization",
-        "ev",
-        "ev_divide_by_ebitda",
-        "p_divide_by_e",
-        "p_divide_by_bv",
-        "p_divide_by_s",
-        "ev_divide_by_s",
-    }
-    assert set(complex_names) - set(everything) == unregistered
+    assert set(complex_names) <= set(everything)
     assert standard == [name for name in everything if name not in complex_names]
     annual = qnfund.get_annual_indicator_names()
     assert {"assets", "equity", "liabilities", "shares", "debt"} <= set(annual)
@@ -371,9 +382,13 @@ def test_computed_facts_validate_period_and_map_series_to_dates() -> None:
     assert quarters.dropna().tolist() == [100.0, 160.0, 180.0]
 
 
+FIRST_DAY = float(np.datetime64(business_days(1)[0], "D").astype(np.int64))
+
+
 def facts_cube(overrides: dict[str, list[float]]) -> xr.DataArray:
     names = sorted(
-        {fact for spec in qnfund.GLOBAL_INDICATORS.values() for fact in spec["facts"]} | {"close"}
+        {fact for spec in qnfund.GLOBAL_INDICATORS.values() for fact in spec["facts"]}
+        | {"close", "split_cumprod", qnfund.SHARES_PERIOD_FIELD}
     )
     values = np.full((3, len(names), 1), np.nan)
     for name, series in overrides.items():
@@ -413,7 +428,9 @@ def test_composite_builders_prefer_primary_facts() -> None:
             "us-gaap:Depreciation": [8.0, nan, 8.0],
             "us-gaap:AmortizationOfIntangibleAssets": [2.0, 2.0, 2.0],
             "close": [10.0, 10.0, 10.0],
+            "split_cumprod": [1.0, 1.0, 1.0],
             "dei:EntityCommonStockSharesOutstanding": [3.0, 3.0, 3.0],
+            qnfund.SHARES_PERIOD_FIELD: [FIRST_DAY] * 3,
         }
     )
     assert row(qnfund.build_equity(facts)) == [400.0, 500.0, 500.0]
@@ -447,6 +464,8 @@ def test_every_registered_indicator_builder_returns_an_aligned_series() -> None:
             "us-gaap:LongTermDebtAndCapitalLeaseObligationsCurrent": [4.0, 4.0, 4.0],
             "us-gaap:LongTermDebtAndCapitalLeaseObligations": [6.0, 6.0, 6.0],
             "dei:EntityCommonStockSharesOutstanding": [2.0, 2.0, 2.0],
+            "split_cumprod": [1.0, 1.0, 1.0],
+            qnfund.SHARES_PERIOD_FIELD: [FIRST_DAY] * 3,
         }
     )
     for name, spec in qnfund.GLOBAL_INDICATORS.items():
