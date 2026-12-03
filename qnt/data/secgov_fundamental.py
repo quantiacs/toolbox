@@ -42,6 +42,8 @@ _FACT_COLUMNS = (
     "period_length",
     "segment",
 )
+_SHARES_FACT = "dei:EntityCommonStockSharesOutstanding"
+SHARES_PERIOD_FIELD = "dei:EntityCommonStockSharesOutstanding:period"
 
 GLOBAL_ANNUAL_US_GAAPS: list[str] = [
     "us-gaap:GainsLossesOnExtinguishmentOfDebt",
@@ -147,6 +149,13 @@ def _resolve_indicators(
     )
 
 
+def _require_ascending_time(times: npt.NDArray[np.datetime64]) -> None:
+    if not bool(np.all(times[1:] >= times[:-1])):
+        raise ValueError(
+            "the market data must have the dates in ascending order: load the data with forward_order=True"
+        )
+
+
 def load_indicators_for(
     stocks_market_data: xr.DataArray,
     indicator_names: list[str] | None = None,
@@ -154,6 +163,21 @@ def load_indicators_for(
     indicators_builders: dict[str, IndicatorSpec] | None = None,
 ) -> xr.DataArray:
     names_to_load, builders = _resolve_indicators(indicator_names, indicators_builders)
+    has_split_cumprod = "split_cumprod" in stocks_market_data.coords["field"].values
+    if not has_split_cumprod:
+        split_cumprod_names = list(
+            dict.fromkeys(
+                name
+                for name in names_to_load
+                if name in builders and builders[name]["build"] in _SPLIT_CUMPROD_BUILDERS
+            )
+        )
+        if split_cumprod_names:
+            raise ValueError(
+                "stocks_market_data must have the field 'split_cumprod' for the indicators: "
+                + ", ".join(split_cumprod_names)
+            )
+    _require_ascending_time(stocks_market_data.coords["time"].values)
 
     fundamental_data = get_computed_facts(stocks_market_data, names_to_load, time_period, builders)
     _ffill_fields_in_place(
@@ -165,7 +189,10 @@ def load_indicators_for(
             if name not in GLOBAL_CUSTOM_LTM_US_GAAPS
         ],
     )
-    merged_data = xr.concat([fundamental_data, stocks_market_data.sel(field="close")], "field")
+    market_fields = [stocks_market_data.sel(field="close")]
+    if has_split_cumprod:
+        market_fields.append(stocks_market_data.sel(field="split_cumprod"))
+    merged_data = xr.concat([fundamental_data, *market_fields], "field")
     del fundamental_data
     valid_names = [indicator for indicator in names_to_load if indicator in builders]
 
@@ -206,7 +233,10 @@ def get_computed_facts(
         )
     )
 
-    fundamental_data = initialize_fundamental_data(stocks_market_data, facts_names)
+    computed_names = (
+        [*facts_names, SHARES_PERIOD_FIELD] if _SHARES_FACT in facts_names else facts_names
+    )
+    fundamental_data = initialize_fundamental_data(stocks_market_data, computed_names)
     cik_asset = {_required_cik(asset): asset["id"] for asset in assets_with_ciks}
 
     times = np.array(fundamental_data.coords["time"].values, dtype="datetime64[ns]")
@@ -272,15 +302,28 @@ def _compute_series(
 ) -> SeriesDict:
     if fact_name not in GLOBAL_ANNUAL_US_GAAPS and fact_name in GLOBAL_CUSTOM_LTM_US_GAAPS:
         return GLOBAL_CUSTOM_LTM_US_GAAPS[fact_name](fact_name, reports)
-    facts = IndicatorUtils.get_filtered(named_reports, [fact_name])
     if fact_name in GLOBAL_ANNUAL_US_GAAPS:
         instant = InstantIndicatorBuilder(fact_name, [fact_name], True, build_instant_strategy)
-        facts_no_segment = [f for f in facts if "segment" not in f or f["segment"] is None]
-        return instant.build_series_dict(facts_no_segment)
+        return instant.build_series_dict(_instant_facts(fact_name, named_reports))
+    facts = IndicatorUtils.get_filtered(named_reports, [fact_name])
     period = PeriodIndicatorBuilder(
         fact_name, [fact_name], True, time_period, build_period_strategy
     )
     return period.build_series_dict(facts)
+
+
+def _instant_facts(fact_name: str, named_reports: list[SecFact]) -> list[SecFact]:
+    facts = IndicatorUtils.get_filtered(named_reports, [fact_name])
+    return [f for f in facts if "segment" not in f or f["segment"] is None]
+
+
+def _shares_period_days(named_reports: list[SecFact]) -> SeriesDict:
+    builder = InstantIndicatorBuilder(_SHARES_FACT, [_SHARES_FACT], True)
+    periods = builder.build_period_dict(_instant_facts(_SHARES_FACT, named_reports))
+    return {
+        day: float(np.datetime64(period.date(), "D").astype(np.int64))
+        for day, period in periods.items()
+    }
 
 
 def _iter_series(
@@ -313,6 +356,12 @@ def _iter_series(
                     build_instant_strategy,
                 ),
             )
+            if fact_name == _SHARES_FACT:
+                yield (
+                    asset_name,
+                    SHARES_PERIOD_FIELD,
+                    _shares_period_days(reports_by_name.get(fact_name, [])),
+                )
 
 
 def _write_series(
@@ -621,7 +670,9 @@ def build_depreciation_and_amortization(fundamental_facts: xr.DataArray) -> xr.D
 
 def build_ebitda_use_income_before_taxes(fundamental_facts: xr.DataArray) -> xr.DataArray:
     income_before_taxes = build_income_before_taxes(fundamental_facts)
-    depreciation_and_amortization = build_depreciation_and_amortization(fundamental_facts).fillna(0)
+    depreciation_and_amortization = (
+        build_depreciation_and_amortization(fundamental_facts).ffill("time").fillna(0)
+    )
     interest_income_expense_net = build_interest_income_expense_net(fundamental_facts).fillna(0)
     interest_expense = build_interest_expense(fundamental_facts).fillna(0)
 
@@ -643,7 +694,7 @@ def build_ebitda_use_operating_income(fundamental_facts: xr.DataArray) -> xr.Dat
     return (
         _filled_sum(
             build_operating_income(fundamental_facts),
-            build_depreciation_and_amortization(fundamental_facts),
+            build_depreciation_and_amortization(fundamental_facts).ffill("time"),
             build_nonoperating_income_expense(fundamental_facts),
             build_losses_on_extinguishment_of_debt(fundamental_facts),
         )
@@ -686,11 +737,40 @@ def build_ev(fundamental_facts: xr.DataArray) -> xr.DataArray:
     return market_capitalization + net_debt
 
 
+def _at_days(series: xr.DataArray, days: xr.DataArray) -> xr.DataArray:
+    """At each time, the asset's last known value at a time not later than the day and this time;
+    without one, the asset's first known value if its time is not later than this time.
+    NaN otherwise and for an unknown day: no value depends on data after its time."""
+    times = series.coords["time"].values
+    _require_ascending_time(times)
+    time_axis = series.dims.index("time")
+    values = np.moveaxis(series.values, time_axis, 0)
+    day_values = np.moveaxis(days.transpose(*series.dims).values, time_axis, 0)
+    time_days = times.astype("datetime64[D]").astype(np.int64)
+    count = len(time_days)
+    own = np.arange(count).reshape((count,) + (1,) * (values.ndim - 1))
+    missing = np.isnan(values)
+    last_known = np.maximum.accumulate(np.where(missing, -1, own), axis=0)
+    first_known = np.where(missing, count, own).min(axis=0, initial=count)
+    limit = np.minimum(np.searchsorted(time_days, day_values, side="right") - 1, own)
+    up_to_limit = np.take_along_axis(last_known, np.maximum(limit, 0), axis=0)
+    positions = np.where((limit >= 0) & (up_to_limit >= 0), up_to_limit, first_known)
+    usable = ~np.isnan(day_values) & (positions <= own)
+    picked = np.take_along_axis(values, np.minimum(positions, count - 1), axis=0)
+    return series.copy(data=np.moveaxis(np.where(usable, picked, np.nan), 0, time_axis))
+
+
 def build_market_capitalization(fundamental_facts: xr.DataArray) -> xr.DataArray:
+    if "split_cumprod" not in fundamental_facts.coords["field"].values:
+        raise ValueError(
+            "fundamental_facts must have the field 'split_cumprod' for the market capitalization"
+        )
     shares = build_shares(fundamental_facts)
     close_price = fundamental_facts.sel(field="close")
+    split_cumprod = fundamental_facts.sel(field="split_cumprod", drop=True)
+    shares_split_cumprod = _at_days(split_cumprod, fundamental_facts.sel(field=SHARES_PERIOD_FIELD))
 
-    return shares * close_price
+    return shares * close_price / shares_split_cumprod
 
 
 def build_ev_divide_by_ebitda(fundamental_facts: xr.DataArray) -> xr.DataArray:
@@ -726,6 +806,17 @@ def build_ev_divide_by_s(fundamental_facts: xr.DataArray) -> xr.DataArray:
     revenues = build_revenues(fundamental_facts)
 
     return _finite_ratio(ev, revenues)
+
+
+_SPLIT_CUMPROD_BUILDERS: tuple[Callable[[xr.DataArray], xr.DataArray], ...] = (
+    build_market_capitalization,
+    build_ev,
+    build_ev_divide_by_ebitda,
+    build_p_divide_by_e,
+    build_p_divide_by_bv,
+    build_p_divide_by_s,
+    build_ev_divide_by_s,
+)
 
 
 def get_all_indicator_names() -> list[str]:
@@ -873,6 +964,10 @@ GLOBAL_INDICATORS: dict[str, IndicatorSpec] = {
         "facts": FACT_GROUPS["shares"],
         "build": build_shares,
     },
+    "market_capitalization": {
+        "facts": FACT_GROUPS["shares"],
+        "build": build_market_capitalization,
+    },
     "ebitda_use_income_before_taxes": {
         "facts": FACT_GROUPS["income"] + FACT_GROUPS["interest"] + FACT_GROUPS["ebitda"],
         "build": build_ebitda_use_income_before_taxes,
@@ -894,6 +989,17 @@ GLOBAL_INDICATORS: dict[str, IndicatorSpec] = {
         ],
         "build": build_ebitda_simple,
     },
+    "ev": {
+        "facts": FACT_GROUPS["shares"] + FACT_GROUPS["debt"] + FACT_GROUPS["cash_equivalents"],
+        "build": build_ev,
+    },
+    "ev_divide_by_ebitda": {
+        "facts": FACT_GROUPS["ebitda"]
+        + FACT_GROUPS["shares"]
+        + FACT_GROUPS["debt"]
+        + FACT_GROUPS["cash_equivalents"],
+        "build": build_ev_divide_by_ebitda,
+    },
     "liabilities_divide_by_ebitda": {
         "facts": FACT_GROUPS["ebitda"]
         + [
@@ -908,6 +1014,37 @@ GLOBAL_INDICATORS: dict[str, IndicatorSpec] = {
     "net_debt_divide_by_ebitda": {
         "facts": FACT_GROUPS["ebitda"] + FACT_GROUPS["debt"] + FACT_GROUPS["cash_equivalents"],
         "build": build_net_debt_divide_by_ebitda,
+    },
+    "p_divide_by_e": {
+        "facts": [
+            "us-gaap:NetIncomeLoss",
+            "dei:EntityCommonStockSharesOutstanding",
+        ],
+        "build": build_p_divide_by_e,
+    },
+    "p_divide_by_bv": {
+        "facts": [
+            "dei:EntityCommonStockSharesOutstanding",
+            "us-gaap:StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+            "us-gaap:StockholdersEquity",
+        ],
+        "build": build_p_divide_by_bv,
+    },
+    "p_divide_by_s": {
+        "facts": [
+            "dei:EntityCommonStockSharesOutstanding",
+            "us-gaap:Revenues",
+        ],
+        "build": build_p_divide_by_s,
+    },
+    "ev_divide_by_s": {
+        "facts": FACT_GROUPS["debt"]
+        + FACT_GROUPS["cash_equivalents"]
+        + [
+            "dei:EntityCommonStockSharesOutstanding",
+            "us-gaap:Revenues",
+        ],
+        "build": build_ev_divide_by_s,
     },
     "roe": {
         "facts": [

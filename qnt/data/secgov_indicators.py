@@ -362,19 +362,32 @@ class InstantIndicatorBuilder(IndicatorBuilder):
         super().__init__(alias, facts, use_report_date)
         self.build: InstantStrategy = build_strategy or IndicatorUtils.build_series_fill_gaps
 
+    def _report_facts(self, fact_data: list[SecFact]) -> list[tuple[dt.datetime, SecFact]]:
+        fact_data.sort(key=self.sort_key, reverse=True)
+        return [
+            (_parse_day(report_key), IndicatorUtils.get_restored_by_segment(list(group))[0])
+            for report_key, group in itertools.groupby(fact_data, self.group_key)
+        ]
+
     def build_series_dict(self, fact_data: list[SecFact]) -> SeriesDict:
         if not fact_data:
             return {}
 
-        fact_data.sort(key=self.sort_key, reverse=True)
-        groups = itertools.groupby(fact_data, self.group_key)
-        series_: list[Point] = []
-        for report_key, group in groups:
-            restored = IndicatorUtils.get_restored_by_segment(list(group))
-            series_.append((restored[0]["value"], _parse_day(report_key)))
-
+        series_: list[Point] = [(fact["value"], day) for day, fact in self._report_facts(fact_data)]
         restore = self.build(series_)
         return {g[1].strftime("%Y-%m-%d"): g[0] for g in restore}
+
+    def build_period_dict(self, fact_data: list[SecFact]) -> dict[str, dt.datetime]:
+        """Report day -> end of the period of the fact whose value build_series_dict takes.
+
+        Reports without a value are left out, as their NaN does not replace the forward-filled value.
+        """
+        reported = [
+            (day, _parse_day(_period_key(fact)[-1]))
+            for day, fact in self._report_facts(fact_data)
+            if fact["value"] is not None
+        ]
+        return {day.strftime("%Y-%m-%d"): period for day, period in sorted(reported)}
 
 
 class PeriodIndicatorBuilder(IndicatorBuilder):
