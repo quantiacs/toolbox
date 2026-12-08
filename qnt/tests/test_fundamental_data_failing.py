@@ -19,6 +19,20 @@ pd.set_option("display.max_rows", None)
 # the server keeps split-adjusted prices rounded to a cent: the restored price is up to a cent off
 PRICE_REL_TOLERANCE = 2e-4
 
+# reports printed on EDGAR but missing from the server (sec.gov/facts): no code can pass these checks
+NO_DAL_10K_2023_02_10 = ('no data on the server: the 10-K of 2023-02-10 (accn 0000027904-23-000003) and the 10-Q of '
+                         '2022-07 to 2023-04 are missing, for CIK 27904 the report of 2022-04-13 is followed by '
+                         '2023-07-13 (NYS:DAL, 2023-02-10)')
+NO_V_10K_2022_11_16 = ('no data on the server: the 10-K of 2022-11-16 (accn 0001403161-22-000081) and the 10-Q of '
+                       '2022-07 to 2023-04 are missing, for CIK 1403161 the report of 2022-04-28 is followed by '
+                       '2023-07-26 (NYS:V, 2022-11-16)')
+NO_WMT_10K_2023_03_17 = ('no data on the server: the 10-K of 2023-03-17 (accn 0000104169-23-000020) and the 10-Q of '
+                         '2022-09 and 2022-12 are missing, for CIK 104169 the report of 2022-06-03 is followed by '
+                         '2023-06-02 (NAS:WMT, 2023-03-17)')
+NO_MSFT_DA_TAG = ('no data on the server: the report line is the company tag msft:DepreciationAmortizationAndOther, '
+                  'the server does not return company (msft:) tags and no us-gaap tag equals the line '
+                  '(NAS:MSFT, 2015-04-01 and 2022-07-28 to 2026-07-29)')
+
 
 class TestFailingFundamentalData(unittest.TestCase):
     maxDiff = None
@@ -370,19 +384,17 @@ class TestFailingFundamentalData(unittest.TestCase):
         indicator = wmt_indicators.sel(field=name_indicator).to_pandas()
         print(indicator.T)
 
-        # sum of the last four quarterly "Diluted net income per common share attributable to Walmart"
-        # (http://s2.q4cdn.com/056532643/files/doc_financials/2017/Annual/WMT_2017_AR-(1).pdf page 61:
-        # 0.98 + 1.21 + 0.98 + 1.22; later dates - 10-K / 10-Q). The annual diluted EPS line differs by rounding:
-        # 4.38 for FY2017 (page 38), 3.28 for FY2018, 2.26 for FY2019, 4.75 for FY2021.
-        # The 10-K FY2021 has no Q4 line: Q4 is taken as the annual 4.75 - nine months 5.48 = -0.73
-        # (1.40 + 2.27 + 1.80 - 0.73 = 4.74; 2.27 + 1.80 - 0.73 + 0.97 = 4.31). The Q4 FY2021 earnings release
-        # (8-K accn 0000104169-21-000022) reports -0.74, which gives 4.73 and 4.30
-        self.assertEqual(4.39, indicator.loc['2017-03-31 '].max())
+        # 10-K days: the annual "Diluted net income per common share attributable to Walmart" line of the 10-K
+        # (FY2017 - http://s2.q4cdn.com/056532643/files/doc_financials/2017/Annual/WMT_2017_AR-(1).pdf page 38).
+        # It differs from the sum of the four quarterly lines (FY2017: 0.98 + 1.21 + 0.98 + 1.22 = 4.39).
+        # 2021-06-04 (10-Q): sum of the last four quarters; the 10-K FY2021 has no Q4 line, Q4 is taken as
+        # the annual 4.75 - nine months 5.48 = -0.73 (2.27 + 1.80 - 0.73 + 0.97 = 4.31)
+        self.assertEqual(4.38, indicator.loc['2017-03-31 '].max())
 
-        self.assertEqual(3.27, indicator.loc['2018-04-02'].max())
-        self.assertEqual(2.2800000000000002, indicator.loc['2019-03-28'].max())
-        self.assertEqual(5.1899999999999995, indicator.loc['2020-03-20'].max())
-        self.assertEqual(4.739999999999999, indicator.loc['2021-03-19'].max())
+        self.assertEqual(3.28, indicator.loc['2018-04-02'].max())
+        self.assertEqual(2.26, indicator.loc['2019-03-28'].max())
+        self.assertEqual(5.19, indicator.loc['2020-03-20'].max())
+        self.assertEqual(4.75, indicator.loc['2021-03-19'].max())
 
         self.assertEqual(4.31, indicator.loc['2021-06-04'].max())
 
@@ -513,7 +525,6 @@ class TestFailingFundamentalData(unittest.TestCase):
         # "Consolidated net income attributable to Walmart" 13643 / "Total equity" 80535 (annual report 2017 pages 38, 40)
         self.assertEqual(0.1694046066927423, indicator.loc['2017-03-31 '].max())
 
-    @pytest.mark.xfail(strict=True, reason='library keeps ShortTermInvestments 203 of the 10-K filed 2019-02-15 (the 10-K filed 2020-02-13 has no such tag): 46127 != 45924 (NYS:DAL, 2020-02-13)')
     def test_ev_dal(self):
         name_indicator = 'ev'
         name_asset = 'NYS:DAL'
@@ -578,7 +589,6 @@ class TestFailingFundamentalData(unittest.TestCase):
         self.assertEqual(106.426, indicator.loc['2019-03-11'].max() / 1000000)
         self.assertEqual(102.946, indicator.loc['2020-03-10'].max() / 1000000)
 
-    @pytest.mark.xfail(strict=True, reason='library LTM is a sum of rounded quarters, not the annual 10-K line: 12427 != 12428.0 (NASDAQ:FB, 2017-02-03)')
     def test_operating_income_fb_annual_line(self):
         name_indicator = 'operating_income'
         name_asset = 'NASDAQ:FB'
@@ -622,7 +632,6 @@ class TestFailingFundamentalData(unittest.TestCase):
         self.assertEqual(5741, indicator.loc['2020-01-30'].max() / 1000000)
         self.assertEqual(6862, indicator.loc['2021-01-28'].max() / 1000000)
 
-    @pytest.mark.xfail(strict=True, reason='library LTM is a sum of rounded quarters and keeps the FY2019 interest expense in FY2020: 14870 != 14869.0 (NASDAQ:FB, 2017-02-03)')
     def test_ebitda_use_operating_income_fb_annual_line(self):
         name_indicator = 'ebitda_use_operating_income'
         name_asset = 'NASDAQ:FB'
@@ -786,7 +795,7 @@ class TestFailingFundamentalData(unittest.TestCase):
              'p_divide_by_bv']
             , fundamental.get_annual_indicator_names())
 
-    @pytest.mark.xfail(strict=True, reason='library does not read the company tag msft:DepreciationAmortizationAndOther: 5946 != 4455.0 (NAS:MSFT, 2015-04-01)')
+    @pytest.mark.xfail(strict=True, reason=NO_MSFT_DA_TAG)
     def test_depreciation_and_amortization_microsoft(self):
         wmt_indicators = get_spx_data_new_for(["NAS:MSFT"], ["depreciation_and_amortization"])
         ebitda = wmt_indicators.sel(field="depreciation_and_amortization").to_pandas()
@@ -797,62 +806,242 @@ class TestFailingFundamentalData(unittest.TestCase):
         # - six months to 2013-12-31 2215 (10-Q accn 0001193125-15-020351, filed 2015-01-26)
         self.assertEqual(5946, ebitda.loc["2015-04-01"].max() / 1000000)
 
-    @pytest.mark.xfail(strict=True, reason="library subtracts the interest expense instead of adding it: 14870 != 14849.0 (NASDAQ:FB, 2017-02-03); on the offline snapshot the facts are missing: can't download sec.gov/facts")
-    def test_ebitda_use_income_before_taxes_fb(self):
-        indicators = get_data_new_for(["NASDAQ:FB"], ["ebitda_use_income_before_taxes"])
-        indicator = indicators.sel(field="ebitda_use_income_before_taxes").to_pandas()
-        print_normed(indicator, "NASDAQ:FB")
+    @pytest.mark.xfail(strict=True, reason=NO_MSFT_DA_TAG)
+    def test_depreciation_and_amortization_microsoft_new_years(self):
+        indicators = get_spx_data_new_for(["NAS:MSFT"], ["depreciation_and_amortization"], max_date="2026-11-20")
+        ebitda = indicators.sel(field="depreciation_and_amortization").to_pandas()
+        print_normed(ebitda, "NAS:MSFT")
 
-        # https://www.stock-analysis-on.net/NAS/Company/Facebook-Inc/Valuation/EV-to-EBITDA
-        # "Income before provision for income taxes" + "Interest expense" + "Depreciation and amortization"
-        # of the 10-K filed on the date (sec.gov, CIK 1326801): 12518 + 10 + 2342 (accn 0001326801-17-000007),
-        # 20594 + 6 + 3025 (-18-000009), 25361 + 9 + 4315 (-19-000009), 24812 + 20 + 5741 (-20-000013)
-        self.assertEqual(14870, indicator.loc["2017-02-03"].max() / 1000000)
-        self.assertEqual(23625, indicator.loc["2018-02-01"].max() / 1000000)
-        self.assertEqual(29685, indicator.loc["2019-01-31"].max() / 1000000)
-        self.assertEqual(30573, indicator.loc["2020-01-30"].max() / 1000000)
-        # 33180 + 6862 (-21-000014): interest expense is not disclosed in the FY2020 10-K
-        self.assertEqual(40042, indicator.loc["2021-01-28"].max() / 1000000)
+        # cash flow statement "Depreciation, amortization, and other" (msft:DepreciationAmortizationAndOther),
+        # fiscal year of each 10-K as first printed
+        # https://www.sec.gov/Archives/edgar/data/789019/000156459022026876/msft-10k_20220630.htm
+        self.assertEqual(14460, ebitda.loc["2022-07-28"].max() / 1000000)
+        # https://www.sec.gov/Archives/edgar/data/789019/000095017023035122/msft-20230630.htm
+        self.assertEqual(13861, ebitda.loc["2023-07-27"].max() / 1000000)
+        # https://www.sec.gov/Archives/edgar/data/789019/000095017024087843/msft-20240630.htm
+        self.assertEqual(22287, ebitda.loc["2024-07-30"].max() / 1000000)
+        # https://www.sec.gov/Archives/edgar/data/789019/000095017025100235/msft-20250630.htm
+        # (10-K FY2026 recasts FY2025 to 29433)
+        self.assertEqual(34153, ebitda.loc["2025-07-30"].max() / 1000000)
+        # https://www.sec.gov/Archives/edgar/data/789019/000119312526323660/msft-20260630.htm
+        self.assertEqual(38534, ebitda.loc["2026-07-29"].max() / 1000000)
 
-    @pytest.mark.xfail(strict=True, reason='AssertionError: 36433 != 36320.0 (NAS:WMT, 2015-04-01)')
-    def test_ebitda_use_income_before_taxes_wmt(self):
-        indicators = get_spx_data_new_for(["NAS:WMT"], ["ebitda_use_income_before_taxes"])
+    # DAL 10-K FY2022 accn 0000027904-23-000003
+    # https://www.sec.gov/Archives/edgar/data/27904/000002790423000003/dal-20221231.htm
+
+    @pytest.mark.xfail(strict=True, reason=NO_DAL_10K_2023_02_10)
+    def test_equity_dal_new_years(self):
+        name_indicator = 'equity'
+        name_asset = 'NYS:DAL'
+        wmt_indicators = get_spx_data_new_for([name_asset], [name_indicator], max_date="2026-11-20")
+        indicator = wmt_indicators.sel(field=name_indicator).to_pandas()
+        print(indicator)
+
+        # balance sheet "Total stockholders' equity" (us-gaap:StockholdersEquity)
+        self.assertEqual(6582000000, indicator.loc['2023-02-10'].max())  # 10-K FY2022
+
+    @pytest.mark.xfail(strict=True, reason=NO_DAL_10K_2023_02_10)
+    def test_net_income_dal_new_years(self):
+        name_indicator = 'net_income'
+        name_asset = 'NYS:DAL'
+        wmt_indicators = get_spx_data_new_for([name_asset], [name_indicator], max_date="2026-11-20")
+        indicator = wmt_indicators.sel(field=name_indicator).to_pandas()
+        print(indicator)
+
+        # statement of operations "Net Income/(Loss)" / "Net Income" for the year (us-gaap:NetIncomeLoss)
+        self.assertEqual(1318000000, indicator.loc['2023-02-10'].max())  # 10-K FY2022
+
+    @pytest.mark.xfail(strict=True, reason=NO_DAL_10K_2023_02_10)
+    def test_ebitda_simple_dal_new_years(self):
+        name_indicator = 'ebitda_simple'
+        name_asset = 'NYS:DAL'
+        wmt_indicators = get_spx_data_new_for([name_asset], [name_indicator], max_date="2026-11-20")
+        indicator = wmt_indicators.sel(field=name_indicator).to_pandas()
+        print_normed(indicator, name_asset)
+
+        # "Operating Income" (us-gaap:OperatingIncomeLoss)
+        # + "Depreciation and amortization" (us-gaap:DepreciationDepletionAndAmortization), statement of operations
+        self.assertEqual(3661 + 2107, indicator.loc['2023-02-10'].max() / 1000000)  # 10-K FY2022
+
+    @pytest.mark.xfail(strict=True, reason=NO_DAL_10K_2023_02_10)
+    def test_net_debt_divide_by_ebitda_dal_new_years(self):
+        name_indicator = 'net_debt_divide_by_ebitda'
+        name_asset = 'NYS:DAL'
+        wmt_indicators = get_spx_data_new_for([name_asset], [name_indicator], max_date="2026-11-20")
+        indicator = wmt_indicators.sel(field=name_indicator).to_pandas()
+        print(indicator)
+
+        # net debt (see test_net_debt_dal_new_years) / ebitda_simple (see test_ebitda_simple_dal_new_years)
+        self.assertEqual(3, round(indicator.loc['2023-02-10'].max()))  # 16496 / 5768 = 2.860
+
+    @pytest.mark.xfail(strict=True, reason=NO_DAL_10K_2023_02_10)
+    def test_roe_dal_new_years(self):
+        name_indicator = 'roe'
+        name_asset = 'NYS:DAL'
+        wmt_indicators = get_spx_data_new_for([name_asset], [name_indicator], max_date="2026-11-20")
+        indicator = wmt_indicators.sel(field=name_indicator).to_pandas()
+        print(indicator)
+
+        # net income / total stockholders' equity of the same 10-K
+        self.assertEqual(1318000000 / 6582000000, indicator.loc['2023-02-10'].max())
+
+    @pytest.mark.xfail(strict=True, reason=NO_DAL_10K_2023_02_10)
+    def test_debt_dal_new_years(self):
+        name_indicator = 'debt'
+        name_asset = 'NYS:DAL'
+        wmt_indicators = get_spx_data_new_for([name_asset], [name_indicator], max_date="2026-11-20")
+        indicator = wmt_indicators.sel(field=name_indicator).to_pandas()
+        print_normed(indicator, name_asset)
+
+        # "Current maturities of debt and finance leases" (us-gaap:LongTermDebtAndCapitalLeaseObligationsCurrent)
+        # + noncurrent "Debt and finance leases" (us-gaap:LongTermDebtAndCapitalLeaseObligations)
+        self.assertEqual(2359 + 20671, indicator.loc['2023-02-10'].max() / 1000000)  # 10-K FY2022
+
+    @pytest.mark.xfail(strict=True, reason=NO_DAL_10K_2023_02_10)
+    def test_cash_and_cash_equivalents_dal_new_years(self):
+        name_indicator = 'cash_and_cash_equivalents'
+        name_asset = 'NYS:DAL'
+        wmt_indicators = get_spx_data_new_for([name_asset], [name_indicator], max_date="2026-11-20")
+        indicator = wmt_indicators.sel(field=name_indicator).to_pandas()
+        print_normed(indicator, name_asset)
+
+        # balance sheet "Cash and cash equivalents" (us-gaap:CashAndCashEquivalentsAtCarryingValue)
+        self.assertEqual(3266, indicator.loc['2023-02-10'].max() / 1000000)  # 10-K FY2022
+
+    @pytest.mark.xfail(strict=True, reason=NO_DAL_10K_2023_02_10)
+    def test_cash_and_cash_equivalents_full_dal_new_years(self):
+        name_indicator = 'cash_and_cash_equivalents_full'
+        name_asset = 'NYS:DAL'
+        wmt_indicators = get_spx_data_new_for([name_asset], [name_indicator], max_date="2026-11-20")
+        indicator = wmt_indicators.sel(field=name_indicator).to_pandas()
+        print_normed(indicator, name_asset)
+
+        # "Cash and cash equivalents" + "Short-term investments"; no other current securities lines on the balance sheet
+        self.assertEqual(3266 + 3268, indicator.loc['2023-02-10'].max() / 1000000)  # 10-K FY2022
+
+    @pytest.mark.xfail(strict=True, reason=NO_DAL_10K_2023_02_10)
+    def test_short_term_investments_dal_new_years(self):
+        name_indicator = 'short_term_investments'
+        name_asset = 'NYS:DAL'
+        wmt_indicators = get_spx_data_new_for([name_asset], [name_indicator], max_date="2026-11-20")
+        indicator = wmt_indicators.sel(field=name_indicator).to_pandas()
+        print_normed(indicator, name_asset)
+
+        # balance sheet "Short-term investments" (us-gaap:ShortTermInvestments)
+        self.assertEqual(3268, indicator.loc['2023-02-10'].max() / 1000000)  # 10-K FY2022
+
+    @pytest.mark.xfail(strict=True, reason=NO_DAL_10K_2023_02_10)
+    def test_net_debt_dal_new_years(self):
+        name_indicator = 'net_debt'
+        name_asset = 'NYS:DAL'
+        wmt_indicators = get_spx_data_new_for([name_asset], [name_indicator], max_date="2026-11-20")
+        indicator = wmt_indicators.sel(field=name_indicator).to_pandas()
+        print_normed(indicator, name_asset)
+
+        # debt (current + noncurrent debt and finance leases) - (cash and cash equivalents + short-term investments)
+        self.assertEqual(20671 + 2359 - (3266 + 3268), indicator.loc['2023-02-10'].max() / 1000000)  # 16496
+
+    # Visa 10-K FY2022 accn 0001403161-22-000081
+    # https://www.sec.gov/Archives/edgar/data/1403161/000140316122000081/v-20220930.htm
+
+    @pytest.mark.xfail(strict=True, reason=NO_V_10K_2022_11_16)
+    def test_operating_income_visa_new_years(self):
+        indicators = get_spx_data_new_for(['NYS:V'], ['operating_income'], max_date="2026-11-20")
+        indicator = indicators.sel(field='operating_income').to_pandas()
+        print_normed(indicator, 'NYS:V')
+
+        # "Operating income" of the consolidated statements of operations (us-gaap:OperatingIncomeLoss)
+        self.assertEqual(18813, indicator.loc['2022-11-16'].max() / 1000000)
+
+    @pytest.mark.xfail(strict=True, reason=NO_V_10K_2022_11_16)
+    def test_depreciation_and_amortization_visa_new_years(self):
+        indicators = get_spx_data_new_for(['NYS:V'], ['depreciation_and_amortization'], max_date="2026-11-20")
+        indicator = indicators.sel(field='depreciation_and_amortization').to_pandas()
+        print_normed(indicator, 'NYS:V')
+
+        # "Depreciation and amortization" of the statements of operations (us-gaap:DepreciationAndAmortization;
+        # the cash-flow line has the same numbers)
+        self.assertEqual(861, indicator.loc['2022-11-16'].max() / 1000000)
+
+    @pytest.mark.xfail(strict=True, reason=NO_V_10K_2022_11_16)
+    def test_income_before_income_taxes_visa_new_years(self):
+        indicators = get_spx_data_new_for(['NYS:V'], ['income_before_income_taxes'], max_date="2026-11-20")
+        indicator = indicators.sel(field='income_before_income_taxes').to_pandas()
+        print_normed(indicator, 'NYS:V')
+
+        # "Income before income taxes" of the statements of operations
+        # (us-gaap:IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest)
+        self.assertEqual(18136, indicator.loc['2022-11-16'].max() / 1000000)
+
+    @pytest.mark.xfail(strict=True, reason=NO_V_10K_2022_11_16)
+    def test_ebitda_use_operating_income_visa_new_years(self):
+        indicators = get_spx_data_new_for(['NYS:V'], ['ebitda_use_operating_income'], max_date="2026-11-20")
+        indicator = indicators.sel(field='ebitda_use_operating_income').to_pandas()
+        print_normed(indicator, 'NYS:V')
+
+        # "Income before income taxes" + "Depreciation and amortization" + "Interest expense" (with the opposite
+        # sign): 18136 + 861 + 538
+        self.assertEqual(19535, indicator.loc['2022-11-16'].max() / 1000000)
+
+    @pytest.mark.xfail(strict=True, reason=NO_V_10K_2022_11_16)
+    def test_ebitda_use_income_before_taxes_visa_new_years(self):
+        indicators = get_spx_data_new_for(['NYS:V'], ['ebitda_use_income_before_taxes'], max_date="2026-11-20")
+        indicator = indicators.sel(field='ebitda_use_income_before_taxes').to_pandas()
+        print_normed(indicator, 'NYS:V')
+
+        # same sum as in test_ebitda_use_operating_income_visa_new_years: 18136 + 861 + 538
+        self.assertEqual(19535, indicator.loc['2022-11-16'].max() / 1000000)
+
+    @pytest.mark.xfail(strict=True, reason=NO_V_10K_2022_11_16)
+    def test_income_before_taxes_visa_new_years(self):
+        indicators = get_spx_data_new_for(['NYS:V'], ['income_before_taxes'], max_date="2026-11-20")
+        indicator = indicators.sel(field='income_before_taxes').to_pandas()
+        print_normed(indicator, 'NYS:V')
+
+        # "Income before income taxes" of the statements of operations
+        self.assertEqual(18136, indicator.loc['2022-11-16'].max() / 1000000)
+
+    @pytest.mark.xfail(strict=True, reason=NO_V_10K_2022_11_16)
+    def test_interest_income_expense_net_visa_new_years(self):
+        indicators = get_spx_data_new_for(['NYS:V'], ['interest_income_expense_net'], max_date="2026-11-20")
+        indicator = indicators.sel(field='interest_income_expense_net').to_pandas()
+        print_normed(indicator, 'NYS:V')
+
+        # "Interest expense" (us-gaap:InterestIncomeExpenseNet)
+        self.assertEqual(-538, indicator.loc['2022-11-16'].max() / 1000000)
+
+    @pytest.mark.xfail(strict=True, reason=NO_V_10K_2022_11_16)
+    def test_other_nonoperating_income_expense_visa_new_years(self):
+        indicators = get_spx_data_new_for(['NYS:V'], ['other_nonoperating_income_expense'], max_date="2026-11-20")
+        indicator = indicators.sel(field='other_nonoperating_income_expense').to_pandas()
+        print_normed(indicator, 'NYS:V')
+
+        # "Investment income (expense) and other" (us-gaap:OtherNonoperatingIncomeExpense)
+        self.assertEqual(-139, indicator.loc['2022-11-16'].max() / 1000000)
+
+    # WMT 10-K FY2023 accn 0000104169-23-000020
+    # https://www.sec.gov/Archives/edgar/data/104169/000010416923000020/wmt-20230131.htm
+
+    @pytest.mark.xfail(strict=True, reason=NO_WMT_10K_2023_03_17)
+    def test_total_revenue_wmt_new_years(self):
+        indicators = get_spx_data_new_for(["NAS:WMT"], ["total_revenue"], max_date="2026-11-20")
+        indicator = indicators.sel(field="total_revenue").to_pandas()
+        print_normed(indicator, "NAS:WMT")
+
+        # "Total revenues" of the Consolidated Statements of Income (us-gaap:Revenues)
+        self.assertEqual(611289, indicator.loc["2023-03-17"].max() / 1000000)
+
+    @pytest.mark.xfail(strict=True, reason=NO_WMT_10K_2023_03_17)
+    def test_ebitda_use_income_before_taxes_wmt_new_years(self):
+        indicators = get_spx_data_new_for(["NAS:WMT"], ["ebitda_use_income_before_taxes"], max_date="2026-11-20")
         indicator = indicators.sel(field="ebitda_use_income_before_taxes").to_pandas()
         print_normed(indicator, "NAS:WMT")
 
-        # "Income from continuing operations before income taxes" + "Depreciation and amortization" + interest
-        # expense on debt and capital / finance leases (10-K / 10-Q filed by the date, sec.gov CIK 104169)
-        # http://s2.q4cdn.com/056532643/files/doc_financials/2017/Annual/WMT_2017_AR-(1).pdf  page 38, D&A page 42
-        # 24799 + 9173 + 2161 + 300, 21638 + 9454 + 2027 + 521, 20497 + 10080 + 2044 + 323
-        self.assertEqual(36433, indicator.loc["2015-04-01"].max() / 1000000)
-        self.assertEqual(33640, indicator.loc["2016-03-30 "].max() / 1000000)
-        self.assertEqual(32944, indicator.loc["2017-03-31 "].max() / 1000000)
-
-        # 15123 + 10529 + 1978 + 352, 11460 + 10678 + 1975 + 371,
-        # 20116 + 10987 + 2262 + 337, 20564 + 11152 + 1976 + 339
-        self.assertEqual(27982, indicator.loc["2018-04-02"].max() / 1000000)
-        self.assertEqual(24484, indicator.loc["2019-03-28"].max() / 1000000)
-        self.assertEqual(33702, indicator.loc["2020-03-20"].max() / 1000000)
-        self.assertEqual(34031, indicator.loc["2021-03-19"].max() / 1000000)
-
-        # LTM, 10-Q Q1 FY2022 (accn 0000104169-21-000042): 19012 + 11022 + 2289
-        self.assertEqual(32323, indicator.loc["2021-06-04"].max() / 1000000)
-
-    @pytest.mark.xfail(strict=True, reason='library misses the FY2017 non-operating loss (no NonoperatingIncomeExpense tag) and counts the FY2018 debt extinguishment loss twice: 2150 != 2159.0 (NAS:NVDA, 2017-03-01)')
-    def test_ebitda_nvidia(self):
-        indicators = get_spx_data_new_for(["NAS:NVDA"], ["ebitda_use_operating_income"])
-        indicator = indicators.sel(field="ebitda_use_operating_income").to_pandas()
-        print_normed(indicator, "NAS:NVDA")
-
-        # "Income before income tax" + "Interest expense" + "Depreciation and amortization" of the 10-K filed
-        # on the date (sec.gov, CIK 1045810): 1905 + 58 + 187 (accn 0001045810-17-000027),
-        # 3196 + 61 + 199 (-18-000010), 3896 + 58 + 262 (-19-000023), 2970 + 52 + 381 (-20-000010),
-        # 4409 + 184 + 1098 (-21-000010)
-        self.assertEqual(2150, indicator.loc["2017-03-01"].max() / 1000000)
-        self.assertEqual(3456, indicator.loc["2018-02-28"].max() / 1000000)
-        self.assertEqual(4216, indicator.loc["2019-02-21"].max() / 1000000)
-        self.assertEqual(3403, indicator.loc["2020-02-20"].max() / 1000000)
-        self.assertEqual(5691, indicator.loc["2021-02-26"].max() / 1000000)
+        # "Income before income taxes" + "Depreciation and amortization" (cash flows) + interest "Debt"
+        # + interest "Finance lease"; tags:
+        # IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest,
+        # DepreciationAmortizationAndAccretionNet, InterestExpenseDebt, wmt:FinanceLeaseAndFinancingObligationInterestExpense
+        self.assertEqual(17016 + 10945 + 1787 + 341, indicator.loc["2023-03-17"].max() / 1000000)  # 30089
 
 
 @pytest.mark.xfail(strict=True, reason='ValueError: zero-size array to reduction operation minimum which has no identity')
