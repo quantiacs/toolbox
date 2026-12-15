@@ -10,8 +10,9 @@ from qnt.data import secgov_fundamental as sf
 NAN = float("nan")
 P = "us-gaap:"
 ALL_FIELDS = sorted(
-    {fact for spec in sf.GLOBAL_INDICATORS.values() for fact in spec["facts"]}
+    {fact for spec in sf.GLOBAL_INDICATORS.values() for fact in sf._indicator_tags(spec)}
     | {"close", "split_cumprod", "dei:EntityCommonStockSharesOutstanding", sf.SHARES_PERIOD_FIELD}
+    | set(sf._GAP_FIELDS.values())
 )
 IBT_FACT = "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments"
 EQUITY_FULL = "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"
@@ -43,7 +44,9 @@ def test_equity_prefers_full_then_simple() -> None:
     check(sf.build_equity(f), [11, 5, NAN])
 
 
-def test_debt_primary_sum_and_secondary_fallback() -> None:
+def test_debt_sums_each_side_borrowings_and_paper() -> None:
+    # each side: the debt with capital leases if not zero, else the long-term debt plus the
+    # finance lease (zero or none: the capital lease)
     nan = NAN
     f = facts(
         LongTermDebtAndCapitalLeaseObligationsCurrent=[2, 0, nan, 2, nan, -6, 2, 0, 2, 2],
@@ -56,10 +59,8 @@ def test_debt_primary_sum_and_secondary_fallback() -> None:
         LongTermDebtNoncurrent=[256] * 10,
         CapitalLeaseObligationsCurrent=[512] * 10,
         CapitalLeaseObligationsNoncurrent=[1024] * 10,
-        OperatingLeaseLiabilityCurrent=[2048] * 10,
-        OperatingLeaseLiabilityNoncurrent=[4096] * 10,
     )
-    check(sf.build_debt(f), [30, 8184, 8184, 8184, 28, 20, 6, 8128, 14, 22])
+    check(sf.build_debt(f), [30, 504, 504, 24, 188, 20, 6, 960, 14, 22])
 
 
 def test_debt_without_any_fact_is_zero() -> None:
@@ -74,8 +75,9 @@ def test_cash_full_sums_parts_and_treats_nan_as_zero() -> None:
         ShortTermInvestments=[4, 4, nan, 4, 4, nan],
         AvailableForSaleSecuritiesCurrent=[8, 8, 8, nan, 8, nan],
         MarketableSecuritiesCurrent=[16, 16, 16, 16, nan, nan],
+        AvailableForSaleSecuritiesDebtSecuritiesCurrent=[32, 32, 32, 32, 32, nan],
     )
-    check(sf.build_cash_and_cash_equivalents_full(f), [30, 28, 26, 22, 14, 0])
+    check(sf.build_cash_and_cash_equivalents_full(f), [62, 60, 58, 54, 46, 0])
 
 
 def test_net_debt_is_debt_minus_cash() -> None:
@@ -129,6 +131,8 @@ def test_interest_net_is_operating_income_minus_income_before_taxes() -> None:
 
 
 def test_depreciation_priority_chain_and_restore() -> None:
+    # DepreciationAmortizationAndAccretionNet; the largest total; the depreciation with the
+    # amortization; the last depreciation with the amortization
     nan = NAN
     f = facts(
         DepreciationAmortizationAndAccretionNet=[2, nan, nan, nan, nan, nan],
@@ -137,17 +141,44 @@ def test_depreciation_priority_chain_and_restore() -> None:
         Depreciation=[16, 16, 16, 16, nan, nan],
         AmortizationOfIntangibleAssets=[1, 1, 1, 1, 32, 64],
     )
-    check(sf.build_depreciation_and_amortization(f), [2, 4, 8, 16, 48, 80])
+    check(sf.build_depreciation_and_amortization(f), [2, 8, 8, 17, 48, 80])
+
+
+def test_depreciation_skips_a_negative_accretion_net_where_another_total_is_positive() -> None:
+    nan = NAN
+    f = facts(
+        DepreciationAmortizationAndAccretionNet=[-5, -5, -5, -5],
+        DepreciationAndAmortization=[7, nan, 0, nan],
+        DepreciationDepletionAndAmortization=[nan, 6, nan, nan],
+        OtherDepreciationAndAmortization=[9, 9, 9, 9],
+    )
+    check(sf.build_depreciation_and_amortization(f), [9, 9, -5, -5])
+
+
+def test_depreciation_takes_the_largest_total_then_the_largest_depreciation_sum() -> None:
+    # totals: DepreciationAndAmortization, DepreciationDepletionAndAmortization,
+    # OtherDepreciationAndAmortization; sums: Depreciation or DepreciationNonproduction with the
+    # amortization of the intangible assets
+    nan = NAN
+    f = facts(
+        DepreciationAndAmortization=[3, nan, nan, nan, nan],
+        DepreciationDepletionAndAmortization=[5, 4, nan, nan, nan],
+        OtherDepreciationAndAmortization=[4, 6, nan, nan, nan],
+        Depreciation=[50, 50, 10, 10, nan],
+        DepreciationNonproduction=[nan, nan, 12, 8, 8],
+        AmortizationOfIntangibleAssets=[1, 1, 2, nan, 3],
+    )
+    check(sf.build_depreciation_and_amortization(f), [5, 6, 14, 10, 11])
 
 
 @pytest.mark.parametrize(
     ("depreciation", "amortization", "expected"),
     [
-        ([0, NAN], [2, 3], [0, NAN]),
-        ([-4, NAN], [1, 3], [-4, NAN]),
+        ([0, NAN], [2, 3], [2, NAN]),
+        ([-4, NAN], [1, 3], [-3, NAN]),
         ([NAN, NAN], [5, 5], [NAN, NAN]),
-        ([0.5, NAN], [1, 3], [0.5, 3.5]),
-        ([NAN, 16, NAN], [2, 4, 8], [NAN, 16, 24]),
+        ([0.5, NAN], [1, 3], [1.5, 3.5]),
+        ([NAN, 16, NAN], [2, 4, 8], [NAN, 20, 24]),
         ([16, NAN], [NAN, NAN], [16, NAN]),
     ],
 )
@@ -169,7 +200,7 @@ def test_ebitda_use_income_before_taxes() -> None:
         InterestExpense=[2, 2, 2, nan, 2, 2, 2, nan],
         InvestmentIncomeInterest=[32, 32, 32, 32, 32, 32, 32, 16],
     )
-    check(sf.build_ebitda_use_income_before_taxes(f), [104, 106, 106, 108, 112, 104, 30, 108])
+    check(sf.build_ebitda_use_income_before_taxes(f), [110, 110, 110, 108, 110, 110, 36, 108])
 
 
 def test_ebitda_use_operating_income() -> None:
@@ -182,7 +213,7 @@ def test_ebitda_use_operating_income() -> None:
         InterestExpense=[32, 0, nan, nan, 32, 32, 32, 32, -32, nan],
         InvestmentIncomeInterest=[64, 64, 64, nan, 64, 64, 64, 64, 64, nan],
     )
-    check(sf.build_ebitda_use_operating_income(f), [62, 94, 94, 30, 60, 62, 54, 46, -2, 4])
+    check(sf.build_ebitda_use_operating_income(f), [46, 14, 14, 14, 44, 46, 54, 46, -18, 4])
 
 
 @pytest.mark.parametrize(
@@ -471,13 +502,474 @@ def test_market_capitalization_without_split_cumprod_names_the_field(
         builder(f)
 
 
+def gap(tag: str) -> str:
+    return f"{P}{tag}:gap"
+
+
+def test_revenue_takes_the_first_candidate_with_a_value_not_marked_as_a_gap() -> None:
+    # Revenues; its gap; RegulatedAndUnregulated...; marked; the 4th candidate; the 13th
+    nan = NAN
+    f = facts(
+        Revenues=[10, 0, nan, 10, nan, nan],
+        **{gap("Revenues"): [0, 1, nan, 1, nan, nan]},
+        RegulatedAndUnregulatedOperatingRevenue=[nan, 20, 21, nan, 22, nan],
+        **{gap("RegulatedAndUnregulatedOperatingRevenue"): [nan, 0, 0, nan, 1, nan]},
+        RevenueFromContractWithCustomerIncludingAssessedTax=[nan, nan, nan, 30, 30, nan],
+        SalesRevenueEnergyServices=[nan, nan, nan, nan, nan, 40],
+    )
+    check(sf.build_revenues(f), [10, 20, 21, 30, 30, 40])
+
+
+def test_revenue_without_an_unmarked_candidate_keeps_the_value_of_the_first() -> None:
+    nan = NAN
+    f = facts(
+        Revenues=[10, 10],
+        **{gap("Revenues"): [0, 1]},
+        SalesRevenueNet=[nan, 5],
+        **{gap("SalesRevenueNet"): [nan, 1]},
+    )
+    check(sf.build_revenues(f), [10, 10])
+
+
+def test_net_income_falls_back_to_common_then_profit_less_minority() -> None:
+    # NetIncomeLoss; common; profit less minority; minority missing; profit marked as a gap
+    nan = NAN
+    f = facts(
+        NetIncomeLoss=[5, nan, nan, nan, nan],
+        NetIncomeLossAvailableToCommonStockholdersBasic=[nan, 7, nan, nan, nan],
+        ProfitLoss=[9, 9, 9, 9, 9],
+        **{gap("ProfitLoss"): [0, 0, 0, 0, 1]},
+        NetIncomeLossAttributableToNoncontrollingInterest=[1, 1, 1, nan, 1],
+    )
+    check(sf.build_net_income(f), [5, 7, 8, 9, 0])
+
+
+@pytest.mark.parametrize(
+    "build", [sf.build_income_before_taxes, sf.build_income_before_income_taxes]
+)
+def test_income_before_taxes_falls_back_to_profit_plus_tax_before_net_income(
+    build: Callable[[xr.DataArray], xr.DataArray],
+) -> None:
+    # profit plus tax; profit marked as a gap: net income plus tax; tax marked: no fallback; MI
+    nan = NAN
+    f = facts(
+        **{IBT_FACT: [nan, nan, nan, 50]},
+        ProfitLoss=[10, 10, 10, 10],
+        **{gap("ProfitLoss"): [0, 1, 0, 0]},
+        IncomeTaxExpenseBenefit=[2, 2, 2, 2],
+        **{gap("IncomeTaxExpenseBenefit"): [0, 0, 1, 0]},
+        NetIncomeLoss=[1, 1, 1, 1],
+    )
+    check(build(f), [12, 3, 0, 50])
+
+
+def test_equity_skips_a_negative_full_equity_where_the_parent_equity_is_positive() -> None:
+    nan = NAN
+    f = facts(
+        **{EQUITY_FULL: [-5, -5, 7, -5]},
+        StockholdersEquity=[10, -3, 10, nan],
+    )
+    check(sf.build_equity(f), [10, -5, 7, -5])
+
+
+def test_depreciation_takes_other_before_the_depreciation_sums_then_nonproduction() -> None:
+    nan = NAN
+    f = facts(
+        Depreciation=[6, nan, nan, nan],
+        AmortizationOfIntangibleAssets=[nan, nan, nan, nan],
+        OtherDepreciationAndAmortization=[3, 3, nan, nan],
+        DepreciationNonproduction=[4, 4, 4, nan],
+    )
+    check(sf.build_depreciation_and_amortization(f), [3, 3, 4, nan])
+
+
+def test_interest_expense_takes_the_candidates_in_order_after_a_gap() -> None:
+    nan = NAN
+    f = facts(
+        InterestExpense=[nan, 0, 2, nan],
+        **{gap("InterestExpense"): [nan, 1, 0, nan]},
+        InterestExpenseDebt=[5, 5, nan, nan],
+        InterestExpenseOperating=[nan, nan, nan, nan],
+        InterestAndDebtExpense=[1, 1, 1, 7],
+        **{gap("InterestAndDebtExpense"): [0, 0, 0, 0]},
+    )
+    check(sf.build_interest_expense(f), [5, 5, 2, 7])
+
+
+def test_gross_interest_of_ebitda_is_interest_expense_alone() -> None:
+    # InterestExpenseDebt is not the gross interest: income less the net interest is taken
+    # nor the expense of the net interest after the end of its series (no expense: the end zero)
+    f = facts(
+        **{IBT_FACT: [100, 100]},
+        DepreciationAmortizationAndAccretionNet=[10, 10],
+        InterestExpenseDebt=[9, 9],
+        InterestIncomeExpenseNet=[-3, 0],
+        **{gap("InterestIncomeExpenseNet"): [0, 1]},
+        InvestmentIncomeInterest=[2, 2],
+    )
+    check(sf.build_ebitda_use_income_before_taxes(f), [115, 110])
+    check(sf.build_interest_income_expense_net(f), [-3, 0])
+    check(sf.build_interest_expense(f), [9, 9])
+
+
+def test_cash_falls_back_to_cash() -> None:
+    nan = NAN
+    f = facts(
+        CashAndCashEquivalentsAtCarryingValue=[nan, 3, 0],
+        **{gap("CashAndCashEquivalentsAtCarryingValue"): [nan, 0, 1]},
+        Cash=[2, 9, 8],
+    )
+    check(sf.build_cash_and_cash_equivalents(f), [2, 3, 8])
+    check(sf.build_cash_and_cash_equivalents_full(f), [2, 3, 8])
+
+
+def test_cash_takes_the_candidates_in_order_after_a_gap() -> None:
+    # CashAndCashEquivalentsAtCarryingValue; Cash; with the restricted cash; with the short-term
+    # investments; with the federal funds sold
+    nan = NAN
+    f = facts(
+        CashAndCashEquivalentsAtCarryingValue=[1, 0, nan, nan, nan],
+        **{gap("CashAndCashEquivalentsAtCarryingValue"): [0, 1, nan, nan, nan]},
+        Cash=[9, 2, nan, nan, nan],
+        CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents=[9, 9, 3, nan, nan],
+        CashCashEquivalentsAndShortTermInvestments=[9, 9, 9, 4, nan],
+        CashCashEquivalentsAndFederalFundsSold=[9, 9, 9, 9, 5],
+        ShortTermInvestments=[2, nan, nan, 6, 10],
+    )
+    check(sf.build_cash_and_cash_equivalents(f), [1, 2, 3, 4, 5])
+    # the short-term investments are not added to the cash with them
+    check(sf.build_cash_and_cash_equivalents_full(f), [3, 2, 3, 4, 15])
+
+
+def test_current_securities_are_not_added_to_the_cash_with_the_short_term_investments() -> None:
+    # the cash with the short-term investments includes the current securities (TGT 2015-03-13);
+    # the cash without them adds the securities
+    nan = NAN
+    f = facts(
+        CashAndCashEquivalentsAtCarryingValue=[nan, 1],
+        CashCashEquivalentsAndShortTermInvestments=[10, 10],
+        ShortTermInvestments=[2, 2],
+        AvailableForSaleSecuritiesCurrent=[3, 3],
+        MarketableSecuritiesCurrent=[4, 4],
+        AvailableForSaleSecuritiesDebtSecuritiesCurrent=[5, 5],
+    )
+    check(sf.build_cash_and_cash_equivalents_full(f), [10, 15])
+
+
+def test_debt_takes_debt_current_and_long_term_debt_where_the_side_has_no_debt() -> None:
+    # no current debt: DebtCurrent; DebtCurrent not below the long-term debt current or the
+    # borrowings: the whole current debt, below: not; no noncurrent debt: LongTermDebt above its
+    # current part, else none (it includes the current part, compared without the current finance
+    # lease); the noncurrent finance lease is added
+    nan = NAN
+    f = facts(
+        LongTermDebtCurrent=[nan, 3, 3, nan, nan, nan, 3, 100, 6, nan],
+        FinanceLeaseLiabilityCurrent=[nan, nan, nan, nan, nan, nan, nan, 10, nan, nan],
+        ShortTermBorrowings=[nan, nan, nan, 4, nan, nan, nan, nan, nan, 6],
+        DebtCurrent=[5, 5, 5, 5, nan, nan, nan, nan, 5, 5],
+        LongTermDebtNoncurrent=[nan, nan, nan, nan, 6, nan, nan, nan, nan, nan],
+        FinanceLeaseLiabilityNoncurrent=[nan, nan, nan, nan, nan, 2, 2, nan, nan, nan],
+        LongTermDebt=[7, 3, 7, 7, 7, 7, 2, 105, 7, 7],
+    )
+    # LongTermDebt less its current part, which the current debt has: 7 - 3, 105 - 100, 7 - 6
+    check(sf.build_debt(f), [12, 5, 9, 12, 6, 9, 5, 115, 7, 13])
+
+
+def test_debt_current_not_below_each_current_part_replaces_them() -> None:
+    # DebtCurrent with the current finance lease, the borrowings and the paper; equal to the
+    # largest part; below the paper
+    nan = NAN
+    f = facts(
+        LongTermDebtCurrent=[2, 2, nan],
+        FinanceLeaseLiabilityCurrent=[1, nan, nan],
+        ShortTermBorrowings=[3, 4, nan],
+        CommercialPaper=[5, nan, 6],
+        DebtCurrent=[8, 4, 5],
+        LongTermDebtNoncurrent=[10, 10, 10],
+    )
+    check(sf.build_debt(f), [18, 14, 16])
+
+
+def test_debt_current_below_the_mixed_current_part_does_not_replace_the_current_parts() -> None:
+    # DebtCurrent below the current debt with the leases (above the borrowings): the mixed part
+    # and the borrowings; not below it: the whole current debt
+    f = facts(
+        LongTermDebtAndCapitalLeaseObligationsCurrent=[6, 6],
+        ShortTermBorrowings=[2, 2],
+        DebtCurrent=[5, 9],
+        LongTermDebtNoncurrent=[10, 10],
+    )
+    check(sf.build_debt(f), [18, 19])
+
+
+def test_debt_takes_the_bank_loans_without_borrowings_and_adds_the_lines_of_credit() -> None:
+    nan = NAN
+    f = facts(
+        ShortTermBorrowings=[3, 0, nan, nan],
+        ShortTermBankLoansAndNotesPayable=[7, 7, 7, nan],
+        LinesOfCreditCurrent=[1, 1, nan, 2],
+        LongTermDebtNoncurrent=[10, 10, 10, 10],
+    )
+    check(sf.build_debt(f), [13, 18, 17, 12])
+
+
+def test_debt_of_the_lines_of_credit_alone_adds_the_notes() -> None:
+    # lines alone: with the notes; lines with another part: no notes; no lines: the notes
+    nan = NAN
+    f = facts(
+        LinesOfCreditCurrent=[50, 50, 50, nan],
+        UnsecuredLongTermDebt=[643, 643, nan, 643],
+        LongTermDebtNoncurrent=[nan, 10, nan, nan],
+    )
+    check(sf.build_debt(f), [693, 60, 50, 643])
+
+
+def test_debt_of_the_lines_of_credit_alone_is_the_combined_debt_where_it_is_filed() -> None:
+    # lines alone with the combined debt: the combined debt; without it or with its zero (the
+    # sibling zero of a report without it): the lines and the notes
+    nan = NAN
+    f = facts(
+        LinesOfCreditCurrent=[50, 50, 50],
+        DebtLongtermAndShorttermCombinedAmount=[500, nan, 0],
+        UnsecuredLongTermDebt=[643, 643, 643],
+    )
+    check(sf.build_debt(f), [500, 693, 693])
+
+
+def test_debt_counts_once_the_long_term_debt_current_equal_to_the_borrowings() -> None:
+    # equal without the mixed current part: once; with it, the mixed part; not equal: both
+    nan = NAN
+    f = facts(
+        ShortTermBorrowings=[4, 4, 4],
+        LongTermDebtCurrent=[4, 4, 3],
+        LongTermDebtAndCapitalLeaseObligationsCurrent=[nan, 6, nan],
+        LongTermDebtNoncurrent=[10, 10, 10],
+    )
+    check(sf.build_debt(f), [14, 20, 17])
+
+
+def test_debt_leaves_out_the_commercial_paper_the_borrowings_cover() -> None:
+    f = facts(ShortTermBorrowings=[10, 3, 4], CommercialPaper=[4, 4, 4])
+    check(sf.build_debt(f), [10, 7, 4])
+
+
+def test_zero_debt_takes_the_combined_debt_then_the_positive_notes() -> None:
+    nan = NAN
+    f = facts(
+        LongTermDebtNoncurrent=[nan, nan, nan, 1],
+        DebtLongtermAndShorttermCombinedAmount=[11, nan, 0, 11],
+        NotesPayable=[5, 5, 5, 5],
+        SeniorNotes=[-3, -3, -3, -3],
+        LoansPayable=[2, 2, nan, 2],
+    )
+    check(sf.build_debt(f), [11, 7, 5, 5])
+
+
+def test_debt_and_cash_tags_are_balance_facts_of_their_indicators() -> None:
+    debt_tags = [
+        P + "ShortTermBankLoansAndNotesPayable",
+        P + "LinesOfCreditCurrent",
+        P + "WarehouseAgreementBorrowings",
+        P + "AdvancesFromFederalHomeLoanBanks",
+        P + "LongTermLineOfCredit",
+    ]
+    cash_tags = [
+        P + "CashAndCashEquivalentsAtCarryingValue",
+        P + "Cash",
+        P + "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
+        P + "CashCashEquivalentsAndShortTermInvestments",
+        P + "CashCashEquivalentsAndFederalFundsSold",
+    ]
+    assert sf._indicator_tags(sf.GLOBAL_INDICATORS["cash_and_cash_equivalents"]) == cash_tags
+    for name in ("debt", "net_debt", "ev"):
+        assert set(debt_tags) <= set(sf._indicator_tags(sf.GLOBAL_INDICATORS[name]))
+    for name in ("cash_and_cash_equivalents_full", "net_debt", "ev"):
+        assert set(cash_tags) <= set(sf._indicator_tags(sf.GLOBAL_INDICATORS[name]))
+    assert set(debt_tags + cash_tags) <= set(sf.GLOBAL_ANNUAL_US_GAAPS)
+    assert all(sf._SIBLING_FACTS[tag] == (sf._ANNUAL_REPORT_FACT,) for tag in debt_tags)
+
+
+def test_debt_does_not_request_the_operating_leases() -> None:
+    assert not [fact for fact in sf.FACT_GROUPS["debt"] if "OperatingLease" in fact]
+
+
+def test_operating_leases_stay_balance_facts_for_the_indicators_of_the_caller() -> None:
+    leases = [fact for fact in sf.GLOBAL_ANNUAL_US_GAAPS if "OperatingLease" in fact]
+    assert len(leases) == 2
+    assert set(leases) <= sf._BALANCE_FACTS
+    assert not set(leases) & set(sf.GLOBAL_INDICATORS["debt"]["facts"])
+
+
+REVENUE_ORDER = [
+    "Revenues",
+    "RegulatedAndUnregulatedOperatingRevenue",
+    "RevenueFromContractWithCustomerExcludingAssessedTax",
+    "RevenueFromContractWithCustomerIncludingAssessedTax",
+    "SalesRevenueNet",
+    "SalesRevenueGoodsNet",
+    "SalesRevenueServicesNet",
+    "RevenuesNetOfInterestExpense",
+    "HomeBuildingRevenue",
+    "HealthCareOrganizationRevenueNetOfPatientServiceRevenueProvisions",
+    "RefiningAndMarketingRevenue",
+    "OilAndGasSalesRevenue",
+    "SalesRevenueEnergyServices",
+]
+INTEREST_ORDER = [
+    "InterestExpense",
+    "InterestExpenseDebt",
+    "InterestExpenseOperating",
+    "InterestAndDebtExpense",
+]
+
+
+@pytest.mark.parametrize("position", range(len(REVENUE_ORDER) - 1))
+def test_revenue_takes_the_earlier_of_two_candidates(position: int) -> None:
+    first, second = REVENUE_ORDER[position : position + 2]
+    check(sf.build_revenues(facts(**{first: [1], second: [2]})), [1])
+
+
+@pytest.mark.parametrize("position", range(len(INTEREST_ORDER) - 1))
+def test_interest_expense_takes_the_earlier_of_two_candidates(position: int) -> None:
+    first, second = INTEREST_ORDER[position : position + 2]
+    check(sf.build_interest_expense(facts(**{first: [1], second: [2]})), [1])
+
+
+def test_net_income_takes_the_net_income_before_the_income_of_the_common_stockholders() -> None:
+    f = facts(NetIncomeLoss=[5], NetIncomeLossAvailableToCommonStockholdersBasic=[7], ProfitLoss=[9])
+    check(sf.build_net_income(f), [5])
+
+
+def test_debt_current_not_below_the_commercial_paper_replaces_it() -> None:
+    check(sf.build_debt(facts(CommercialPaper=[4, 4], DebtCurrent=[5, 3])), [5, 4])
+
+
+@pytest.mark.parametrize(
+    "notes",
+    [
+        "NotesPayable",
+        "ConvertibleLongTermNotesPayable",
+        "ConvertibleDebtNoncurrent",
+        "ConvertibleNotesPayableCurrent",
+        "SeniorNotes",
+        "UnsecuredLongTermDebt",
+        "LoansPayable",
+        "FederalHomeLoanBankAdvances",
+        "OtherBorrowings",
+        "SubordinatedDebt",
+        "JuniorSubordinatedNotes",
+        "WarehouseAgreementBorrowings",
+        "AdvancesFromFederalHomeLoanBanks",
+        "LongTermLineOfCredit",
+    ],
+)
+def test_zero_debt_takes_each_of_the_notes(notes: str) -> None:
+    check(sf.build_debt(facts(**{notes: [3]})), [3])
+
+
 def test_annual_indicator_names_are_those_with_only_annual_facts() -> None:
     names = sf.get_annual_indicator_names()
     expected = [
         name
         for name, spec in sf.GLOBAL_INDICATORS.items()
-        if all(fact in sf.GLOBAL_ANNUAL_US_GAAPS for fact in spec["facts"])
+        if all(fact in sf.GLOBAL_ANNUAL_US_GAAPS for fact in sf._indicator_tags(spec))
     ]
     assert names
     assert names == expected
     assert len(names) < len(sf.GLOBAL_INDICATORS)
+
+
+def test_long_term_debt_leaves_out_its_current_part_given_with_the_leases() -> None:
+    f = facts(LongTermDebt=[105], LongTermDebtAndCapitalLeaseObligationsCurrent=[100])
+    check(sf.build_debt(f), [105])
+
+
+def test_eps_falls_back_to_the_diluted_eps_of_continuing_operations() -> None:
+    check(sf.build_eps(facts(IncomeLossFromContinuingOperationsPerDilutedShare=[3.0])), [3.0])
+    both = facts(IncomeLossFromContinuingOperationsPerDilutedShare=[3.0], EarningsPerShareDiluted=[2.0])
+    check(sf.build_eps(both), [2.0])
+
+
+def test_revenue_of_a_bank_is_the_net_interest_and_the_noninterest_income() -> None:
+    bank = facts(InterestIncomeExpenseNet=[70.0], NoninterestIncome=[30.0])
+    check(sf.build_revenues(bank), [100.0])
+    tagged = facts(Revenues=[500.0], InterestIncomeExpenseNet=[70.0], NoninterestIncome=[30.0])
+    check(sf.build_revenues(tagged), [500.0])
+    contracts = facts(
+        RevenueFromContractWithCustomerIncludingAssessedTax=[6.0],
+        InterestIncomeExpenseNet=[70.0],
+        NoninterestIncome=[30.0],
+    )
+    check(sf.build_revenues(contracts), [100.0])
+    check(sf.build_revenues(facts(InterestIncomeExpenseNet=[-70.0, -70.0])), [NAN, NAN])
+
+
+def test_interest_expense_without_its_tag_is_taken_from_the_net_interest() -> None:
+    net = facts(InterestIncomeExpenseNet=[-40.0, 40.0], InvestmentIncomeInterest=[5.0, 5.0])
+    check(sf.build_interest_expense(net), [45.0, NAN])
+    tagged = facts(InterestExpense=[10.0], InterestIncomeExpenseNet=[-40.0])
+    check(sf.build_interest_expense(tagged), [10.0])
+
+
+def test_debt_reads_the_totals_and_the_notes_given_under_other_tags() -> None:
+    long_total = "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities"
+    check(sf.build_debt(facts(**{long_total: [90.0]}, OtherShortTermBorrowings=[10.0])), [100.0])
+    check(sf.build_debt(facts(**{long_total: [90.0]}, LongTermDebtNoncurrent=[80.0])), [80.0])
+    check(sf.build_debt(facts(DebtAndCapitalLeaseObligations=[77.0])), [77.0])
+    check(sf.build_debt(facts(SeniorNotes=[50.0], SeniorLongTermNotes=[51.0])), [50.0])
+    check(sf.build_debt(facts(SeniorLongTermNotes=[40.0], UnsecuredDebt=[5.0])), [45.0])
+    check(sf.build_debt(facts(NotesPayable=[48.0, 6.0], UnsecuredDebt=[41.0, 34.0])), [48.0, 40.0])
+    check(sf.build_debt(facts(ConvertibleDebtCurrent=[9.0])), [9.0])
+
+
+def test_operating_income_not_reported_stays_empty() -> None:
+    f = facts(
+        OperatingIncomeLoss=[70.0, NAN],
+        **{IBT_FACT: [30.0, 30.0]},
+        InterestExpense=[8.0, 8.0],
+    )
+    check(sf.build_operating_income(f), [70.0, NAN])
+
+
+def test_federal_home_loan_bank_advances_are_added_to_the_debt() -> None:
+    f = facts(
+        OtherShortTermBorrowings=[6.0, 6.0],
+        LongTermDebtAndCapitalLeaseObligations=[26.0, 26.0],
+        AdvancesFromFederalHomeLoanBanks=[20.0, NAN],
+    )
+    check(sf.build_debt(f), [52.0, 32.0])
+    check(sf.build_debt(facts(AdvancesFromFederalHomeLoanBanks=[20.0])), [20.0])
+
+
+def test_lines_of_credit_within_the_short_term_borrowings_are_counted_once() -> None:
+    f = facts(
+        ShortTermBorrowings=[906.0, 10.0],
+        LinesOfCreditCurrent=[132.0, 30.0],
+        LongTermDebtNoncurrent=[3245.0, 100.0],
+    )
+    check(sf.build_debt(f), [4151.0, 140.0])
+
+
+def test_long_term_debt_is_noncurrent_where_the_combined_debt_adds_the_current_part() -> None:
+    f = facts(
+        LongTermDebt=[1172.0, 1172.0],
+        LongTermDebtCurrent=[25.0, 25.0],
+        DebtLongtermAndShorttermCombinedAmount=[1197.0, NAN],
+    )
+    check(sf.build_debt(f), [1197.0, 1172.0])
+
+
+def test_notes_payable_above_the_debt_of_the_other_tags_are_the_debt() -> None:
+    f = facts(LongTermDebt=[31.0, 1500.0], NotesPayable=[1618.0, 1505.0])
+    check(sf.build_debt(f), [1618.0, 1500.0])
+
+
+def test_advances_within_the_long_term_debt_are_counted_once() -> None:
+    f = facts(
+        LongTermDebt=[57.0],
+        SeniorNotes=[38.0],
+        SubordinatedDebt=[3.0],
+        OtherBorrowings=[3.0],
+        AdvancesFromFederalHomeLoanBanks=[13.0],
+    )
+    check(sf.build_debt(f), [57.0])

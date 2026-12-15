@@ -194,33 +194,37 @@ def test_instant_value_wins_over_zero_marker_at_exact_border_gap_current_behavio
     ]
 
 
-# Segment accumulation mutates the input facts
+# Segment accumulation does not change the input facts
 
 
-def test_segment_accumulation_changes_the_value_of_the_first_input_fact_current_behavior() -> None:
+def test_segment_accumulation_does_not_change_the_input_facts() -> None:
     first = sec_fact(FACT_X, YEAR, 365, 30.0, "10-K", "2021-02-20", segment="S1")
     second = sec_fact(FACT_X, YEAR, 365, 12.0, "10-K", "2021-02-20", segment="S2")
     restored = IndicatorUtils.get_restored_by_segment([first, second])
     assert len(restored) == 1
-    assert restored[0] is first
-    assert first["value"] == 42.0
+    assert restored[0] is not first
+    assert restored[0]["value"] == 42.0
+    assert first["value"] == 30.0
     assert second["value"] == 12.0
 
 
-def test_ltm_annual_series_sees_accumulated_segment_value_current_behavior() -> None:
+def test_ltm_takes_no_annual_value_from_accumulated_segment_facts() -> None:
     first = sec_fact(FACT_X, YEAR, 365, 30.0, "10-K", "2021-02-20", segment="S1")
     second = sec_fact(FACT_X, YEAR, 365, 12.0, "10-K", "2021-02-20", segment="S2")
     series = PeriodIndicatorBuilder("x", [FACT_X], True, "ltm").build_series_dict([first, second])
-    assert items(series) == [("2022-03-07", 0), ("2021-02-20", 42.0)]
-    assert first["value"] == 42.0
+    assert items(series) == []
+    assert first["value"] == 30.0
     assert second["value"] == 12.0
 
 
-def test_annual_series_alone_does_not_accumulate_segments_current_behavior() -> None:
+def test_annual_series_takes_no_value_from_segment_facts() -> None:
     first = sec_fact(FACT_X, YEAR, 365, 30.0, "10-K", "2021-02-20", segment="S1")
     second = sec_fact(FACT_X, YEAR, 365, 12.0, "10-K", "2021-02-20", segment="S2")
-    series = PeriodIndicatorBuilder("x", [FACT_X], True, "af").build_series_dict([first, second])
-    assert items(series) == [("2021-02-20", 30.0)]
+    plain = sec_fact(FACT_X, YEAR, 365, 7.0, "10-K/A", "2021-03-15", report_id="r2")
+    series = PeriodIndicatorBuilder("x", [FACT_X], True, "af").build_series_dict(
+        [first, second, plain]
+    )
+    assert items(series) == [("2021-03-15", 7.0)]
     assert first["value"] == 30.0
     assert second["value"] == 12.0
 

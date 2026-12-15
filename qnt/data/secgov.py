@@ -33,6 +33,7 @@ class _SecFactRequired(TypedDict):
 
 class SecFact(_SecFactRequired, total=False):
     segment: object
+    unit: str | None
 
 
 def _parse_forms(js: str) -> list[JsonObject]:

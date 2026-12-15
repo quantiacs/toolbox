@@ -411,12 +411,11 @@ class TestFailingFundamentalData(unittest.TestCase):
         self.assertEqual(1099 + 2256 + 565 + 36015 + 6003, indicator.loc['2017-03-31 '].max() / 1000000)
 
         # https://s2.q4cdn.com/056532643/files/doc_financials/2020/ar/Walmart_2020_Annual_Report.pdf page 54
-        # 575 + 5362 + 1793 + 511 + 43714 + 16171 + 4307: short-term borrowings, long-term debt, operating and
-        # finance lease obligations, current and long-term
         # https://www.sec.gov/cgi-bin/browse-edgar?filenum=001-06991&action=getcompany
-
-        # <us-gaap:OperatingLeaseLiabilityCurrent contextRef="FI2020Q4" decimals="-6" id="d14043724e1814-wk-Fact-792744BB9A725D81B56097016860A62A" unitRef="usd">1793000000</us-gaap:OperatingLeaseLiabilityCurrent>
-        self.assertEqual(72433, indicator.loc['2020-03-20 '].max() / 1000000)
+        # 10-K FY2020 (accn 0000104169-20-000011): ShortTermBorrowings 575 + LongTermDebtCurrent 5362
+        # + FinanceLeaseLiabilityCurrent 511 + LongTermDebtNoncurrent 43714 + FinanceLeaseLiabilityNoncurrent 4307;
+        # operating lease obligations (OperatingLeaseLiabilityCurrent 1793, Noncurrent 16171) are not debt
+        self.assertEqual(575 + 5362 + 511 + 43714 + 4307, indicator.loc['2020-03-20 '].max() / 1000000)  # 54469
 
     def test_ev_tesla(self):
         name_indicator = 'ev'
@@ -441,9 +440,9 @@ class TestFailingFundamentalData(unittest.TestCase):
 
         # net debt (test_net_debt_wmt) / ("Operating income" + "Depreciation and amortization"):
         # 39071 / (22764 + 10080) (annual report 2017 pages 38, 42);
-        # 62968 / (20568 + 10987) (annual report 2020 pages 52, 35)
+        # 45004 / (20568 + 10987) (annual report 2020 pages 52, 35)
         self.assertEqual(1.1895932285957862, indicator.loc['2017-03-31 '].max())
-        self.assertEqual(1.995499920773253, indicator.loc['2020-03-20 '].max())
+        self.assertEqual(1.426208207890984, indicator.loc['2020-03-20 '].max())
 
     def test_net_debt_wmt(self):
         name_indicator = 'net_debt'
@@ -453,13 +452,10 @@ class TestFailingFundamentalData(unittest.TestCase):
         print_normed(indicator, name_asset)
 
         # debt (test_debt_wmt) - "Cash and cash equivalents": 45938 - 6867 (annual report 2017 page 40),
-        # 72433 - 9465 (annual report 2020 page 54)
-        self.assertEqual(39071, indicator.loc['2017-03-31 '].max() / 1000000)
-
         # https://www.sec.gov/cgi-bin/browse-edgar?filenum=001-06991&action=getcompany
-
-        # <us-gaap:OperatingLeaseLiabilityCurrent contextRef="FI2020Q4" decimals="-6" id="d14043724e1814-wk-Fact-792744BB9A725D81B56097016860A62A" unitRef="usd">1793000000</us-gaap:OperatingLeaseLiabilityCurrent>
-        self.assertEqual(62968, indicator.loc['2020-03-20 '].max() / 1000000)
+        # 54469 - 9465 (10-K FY2020, accn 0000104169-20-000011, CashAndCashEquivalentsAtCarryingValue)
+        self.assertEqual(39071, indicator.loc['2017-03-31 '].max() / 1000000)
+        self.assertEqual(54469 - 9465, indicator.loc['2020-03-20 '].max() / 1000000)  # 45004
 
     def test_ev_wmt(self):
         name_indicator = 'ev'
@@ -469,9 +465,12 @@ class TestFailingFundamentalData(unittest.TestCase):
         print_normed(indicator)
 
         # market capitalization (test_market_capitalization_wmt) + net debt: 3033009079 x 72.08 + 39071 (10-K FY2017);
-        # 2802145927 x 141.85 + 39976 (10-Q Q1 FY2022, accn 0000104169-21-000042)
+        # 2802145927 x 141.85 + 25598 (10-Q Q1 FY2022, accn 0000104169-21-000042, 2021-04-30: ShortTermBorrowings 362
+        # + LongTermDebtCurrent 3500 + FinanceLeaseLiabilityCurrent 507 + LongTermDebtNoncurrent 40273
+        # + FinanceLeaseLiabilityNoncurrent 3802 - CashAndCashEquivalentsAtCarryingValue 22846; operating leases
+        # 1448 + 12930 are not debt)
         self.assertEqual(pytest.approx(257690.2944143203, rel=PRICE_REL_TOLERANCE), indicator.loc['2017-03-31 '].max() / 1000000)
-        self.assertEqual(pytest.approx(437460.39974495, rel=PRICE_REL_TOLERANCE), indicator.loc['2021-06-04'].max() / 1000000)
+        self.assertEqual(pytest.approx(423082.39974495, rel=PRICE_REL_TOLERANCE), indicator.loc['2021-06-04'].max() / 1000000)
 
     def test_ev_divide_by_ebitda_wmt(self):
         name_indicator = 'ev_divide_by_ebitda'
@@ -481,9 +480,9 @@ class TestFailingFundamentalData(unittest.TestCase):
         print(indicator.T)
 
         # EV (test_ev_wmt) / ("Operating income" + "Depreciation and amortization"), LTM:
-        # 257690.29 / (22764 + 10080); 437460.40 / (24233 + 11022)
+        # 257690.29 / (22764 + 10080); 423082.40 / (24233 + 11022)
         self.assertEqual(pytest.approx(7.845886445448797, rel=PRICE_REL_TOLERANCE), indicator.loc['2017-03-31 '].max())
-        self.assertEqual(pytest.approx(12.40846404041838, rel=PRICE_REL_TOLERANCE), indicator.loc['2021-06-04'].max())
+        self.assertEqual(pytest.approx(12.000635363634945, rel=PRICE_REL_TOLERANCE), indicator.loc['2021-06-04'].max())
 
     def test_p_divide_by_bv_wmt(self):
         name_indicator = 'p_divide_by_bv'

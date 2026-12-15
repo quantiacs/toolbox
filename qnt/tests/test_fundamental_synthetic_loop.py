@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -11,7 +11,7 @@ import xarray as xr
 
 from qnt.data import secgov_fundamental as sf
 from qnt.data.secgov import SecFact
-from qnt.data.secgov_indicators import AssetInfo, Point, SeriesDict
+from qnt.data.secgov_indicators import AssetInfo, Point
 
 FACT_A = "us-gaap:Assets"
 FACT_B = "us-gaap:StockholdersEquity"
@@ -195,10 +195,10 @@ def test_duplicate_cell_last_written_wins_ascending(monkeypatch: pytest.MonkeyPa
     assert_values(values(result), [NAN, NAN, 2.0, NAN])
 
 
-def test_duplicate_cell_last_written_wins_descending(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_duplicate_cell_latest_day_wins_descending(monkeypatch: pytest.MonkeyPatch) -> None:
     points = {("c1", FACT_A): [("2020-01-05", 2.0), ("2020-01-04", 1.0)]}
     result, _ = run(monkeypatch, points, {"c1": "AAA"})
-    assert_values(values(result), [NAN, NAN, 1.0, NAN])
+    assert_values(values(result), [NAN, NAN, 2.0, NAN])
 
 
 def test_duplicate_cell_with_nan_last_overwrites(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -249,12 +249,10 @@ def test_unknown_cik_is_skipped_and_following_cik_processed(
     assert_values(values(result, "BBB"), [NAN] * 4)
 
 
-def test_cik_asset_missing_in_axis_raises_only_when_written(
+def test_facts_of_an_asset_outside_the_axis_are_skipped(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with pytest.raises(KeyError):
-        run(monkeypatch, {("c1", FACT_A): [("2020-01-03", 1.0)]}, {"c1": "ZZZ"})
-    result, _ = run(monkeypatch, {("c1", FACT_A): [("2021-01-03", 1.0)]}, {"c1": "ZZZ"})
+    result, _ = run(monkeypatch, {("c1", FACT_A): [("2020-01-03", 1.0)]}, {"c1": "ZZZ"})
     assert_values(values(result), [NAN] * 4)
 
 
@@ -308,7 +306,27 @@ def test_default_indicator_names_use_all_indicators(monkeypatch: pytest.MonkeyPa
     install(monkeypatch, sc, [FACT_A])
     result = sf.get_computed_facts(make_market(TIMES, ASSETS))
     expected = {fact for spec in sf.GLOBAL_INDICATORS.values() for fact in spec["facts"]}
-    assert set(result.field.values) == expected | {sf.SHARES_PERIOD_FIELD}
+    concepts = {
+        f"concept:{name}"
+        for spec in sf.GLOBAL_INDICATORS.values()
+        for name in spec.get("concepts", [])
+    }
+    assert len(concepts) == 13
+    former = {
+        "us-gaap:Revenues",
+        "us-gaap:NetIncomeLoss",
+        "us-gaap:EarningsPerShareDiluted",
+        "us-gaap:EarningsPerShare",
+        "us-gaap:StockholdersEquity",
+        "us-gaap:Liabilities",
+        "us-gaap:InterestExpense",
+        "us-gaap:CashAndCashEquivalentsAtCarryingValue",
+        "us-gaap:ShortTermInvestments",
+    }
+    fields = set(result.field.values)
+    assert expected | {sf.SHARES_PERIOD_FIELD} | concepts | former <= fields
+    assert len(fields) == len(result.field.values)
+    assert not any(str(name).endswith(":gap") for name in result.field.values)
 
 
 def test_invalid_time_period_raises() -> None:

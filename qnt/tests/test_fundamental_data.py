@@ -461,7 +461,10 @@ class TestBaseFundamentalData(unittest.TestCase):
         self.assertEqual(115680, indicator.loc['2017-11-03'].max() / 1000000)
         self.assertEqual(114483, indicator.loc['2018-11-05'].max() / 1000000)
         self.assertEqual(108047, indicator.loc['2019-10-31'].max() / 1000000)
-        self.assertEqual(122278, indicator.loc['2020-10-30'].max() / 1000000)  # + OperatingLease + FinanceLease
+        # 10-K FY2020 (accn 0000320193-20-000096): CommercialPaper 4996 + LongTermDebtCurrent 8773
+        # + LongTermDebtNoncurrent 98667 + FinanceLeaseLiabilityCurrent 24 + FinanceLeaseLiabilityNoncurrent 637;
+        # operating leases (OperatingLeaseLiabilityCurrent 1436, Noncurrent 7745) are not debt
+        self.assertEqual(4996 + 8773 + 98667 + 24 + 637, indicator.loc['2020-10-30'].max() / 1000000)  # 113097
 
     def test_debt_apple_new_years(self):
         name_indicator = 'debt'
@@ -470,22 +473,22 @@ class TestBaseFundamentalData(unittest.TestCase):
         indicator = indicators.sel(field=name_indicator).to_pandas()
         print_normed(indicator, name_asset)
 
-        # same composition as the sample's FY2020 value 122278: balance sheet "Commercial paper" (CommercialPaper)
+        # same composition as test_debt_apple FY2020: balance sheet "Commercial paper" (CommercialPaper)
         # + current "Term debt" (LongTermDebtCurrent) + non-current "Term debt" (LongTermDebtNoncurrent)
-        # + lease note: operating leases current/non-current (OperatingLeaseLiabilityCurrent/Noncurrent)
-        # + finance leases current/non-current (FinanceLeaseLiabilityCurrent/Noncurrent)
+        # + lease note: finance leases current/non-current (FinanceLeaseLiabilityCurrent/Noncurrent);
+        # operating leases (OperatingLeaseLiabilityCurrent/Noncurrent) are not debt
         # https://www.sec.gov/Archives/edgar/data/320193/000032019321000105/aapl-20210925.htm
-        self.assertEqual(6000 + 9613 + 109106 + 1449 + 9506 + 79 + 769, indicator.loc['2021-10-29'].max() / 1000000)
+        self.assertEqual(6000 + 9613 + 109106 + 79 + 769, indicator.loc['2021-10-29'].max() / 1000000)  # 125567
         # https://www.sec.gov/Archives/edgar/data/320193/000032019322000108/aapl-20220924.htm
-        self.assertEqual(9982 + 11128 + 98959 + 1534 + 9936 + 129 + 812, indicator.loc['2022-10-28'].max() / 1000000)
+        self.assertEqual(9982 + 11128 + 98959 + 129 + 812, indicator.loc['2022-10-28'].max() / 1000000)  # 121010
         # https://www.sec.gov/Archives/edgar/data/320193/000032019323000106/aapl-20230930.htm
-        self.assertEqual(5985 + 9822 + 95281 + 1410 + 10408 + 165 + 859, indicator.loc['2023-11-03'].max() / 1000000)
+        self.assertEqual(5985 + 9822 + 95281 + 165 + 859, indicator.loc['2023-11-03'].max() / 1000000)  # 112112
         # https://www.sec.gov/Archives/edgar/data/320193/000032019324000123/aapl-20240928.htm
-        self.assertEqual(9967 + 10912 + 85750 + 1488 + 10046 + 144 + 752, indicator.loc['2024-11-01'].max() / 1000000)
+        self.assertEqual(9967 + 10912 + 85750 + 144 + 752, indicator.loc['2024-11-01'].max() / 1000000)  # 107525
         # https://www.sec.gov/Archives/edgar/data/320193/000032019325000079/aapl-20250927.htm
-        self.assertEqual(7979 + 12350 + 78328 + 1579 + 10911 + 538 + 692, indicator.loc['2025-10-31'].max() / 1000000)
+        self.assertEqual(7979 + 12350 + 78328 + 538 + 692, indicator.loc['2025-10-31'].max() / 1000000)  # 99887
         # https://www.sec.gov/Archives/edgar/data/320193/000032019326000026/aapl-20260926.htm
-        self.assertEqual(1997 + 9906 + 68208 + 1554 + 11358 + 700 + 756, indicator.loc['2026-11-03'].max() / 1000000)
+        self.assertEqual(1997 + 9906 + 68208 + 700 + 756, indicator.loc['2026-11-03'].max() / 1000000)  # 81567
 
     def test_debt_hsic(self):
         name_indicator = 'debt'

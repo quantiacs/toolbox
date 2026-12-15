@@ -1,8 +1,9 @@
 from qnt.data.common import *
+import bisect
 import datetime
 import warnings
 from collections.abc import Callable, Collection, Generator, Hashable, Iterable, Sequence
-from typing import List, TypedDict, Union  # noqa: F401  List, Union: names of the old module
+from typing import List, NamedTuple, Protocol, TypedDict, Union, cast  # noqa: F401  List, Union: names of the old module
 
 import numpy as np
 import numpy.typing as npt
@@ -21,13 +22,22 @@ from qnt.data.secgov_indicators import (
     Point as Point,
     QuarterPoint as QuarterPoint,
     SeriesDict,
+    _QF_REPORT_TYPES,
+    _period_key,
+    _without_segment,
 )
 from qnt.data.stocks import get_stocks_type_by_data_name, load_list
 
 
-class IndicatorSpec(TypedDict):
+class _IndicatorSpecRequired(TypedDict):
     facts: list[str]
     build: Callable[[xr.DataArray], xr.DataArray]
+
+
+class IndicatorSpec(_IndicatorSpecRequired, total=False):
+    """facts: the tags the builder reads; concepts: the names of _CONCEPTS it reads."""
+
+    concepts: list[str]
 
 
 _TIME_PERIODS = ("ltm", "qf", "af")
@@ -41,35 +51,241 @@ _FACT_COLUMNS = (
     "period",
     "period_length",
     "segment",
+    "unit",
 )
 _SHARES_FACT = "dei:EntityCommonStockSharesOutstanding"
+_CLASS_OF_STOCK_AXIS = "us-gaap:StatementClassOfStockAxis"
+_PRODUCT_AXIS = "srt:ProductOrServiceAxis"
+_BUSINESS_SEGMENTS_AXIS = "us-gaap:StatementBusinessSegmentsAxis"
+_CURRENCY_PREFIX = "iso4217:"
+_USD = "iso4217:USD"
+# a report whose newest period of a tag ended longer ago gives the tag as a comparative only
+_COMPARATIVE_ONLY_DAYS = 550
 SHARES_PERIOD_FIELD = "dei:EntityCommonStockSharesOutstanding:period"
+_CASH_FACT = "us-gaap:CashAndCashEquivalentsAtCarryingValue"
+_CASH_PART_FACTS = (
+    "us-gaap:ShortTermInvestments",
+    "us-gaap:AvailableForSaleSecuritiesCurrent",
+    "us-gaap:MarketableSecuritiesCurrent",
+    "us-gaap:AvailableForSaleSecuritiesDebtSecuritiesCurrent",
+)
+_INCOME_BEFORE_TAXES_MI = "us-gaap:IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments"
+_INCOME_BEFORE_TAXES_EX = "us-gaap:IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest"
+_NET_INCOME = "us-gaap:NetIncomeLoss"
+_INCOME_TAX = "us-gaap:IncomeTaxExpenseBenefit"
+_EQUITY_FULL = "us-gaap:StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"
+_EQUITY = "us-gaap:StockholdersEquity"
+_LIABILITIES = "us-gaap:Liabilities"
+_LIABILITIES_AND_EQUITY = "us-gaap:LiabilitiesAndStockholdersEquity"
+_EPS_DILUTED = "us-gaap:EarningsPerShareDiluted"
+_INTEREST_EXPENSE = "us-gaap:InterestExpense"
+_NET_INTEREST = "us-gaap:InterestIncomeExpenseNet"
+_PROFIT_LOSS = "us-gaap:ProfitLoss"
+_MINORITY_INCOME = "us-gaap:NetIncomeLossAttributableToNoncontrollingInterest"
+_NET_INCOME_COMMON = "us-gaap:NetIncomeLossAvailableToCommonStockholdersBasic"
+_INTEREST_EXPENSE_DEBT = "us-gaap:InterestExpenseDebt"
+_INTEREST_EXPENSE_OPERATING = "us-gaap:InterestExpenseOperating"
+_INTEREST_AND_DEBT_EXPENSE = "us-gaap:InterestAndDebtExpense"
+_CASH = "us-gaap:Cash"
+_CASH_RESTRICTED = "us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"
+_CASH_SHORT_TERM = "us-gaap:CashCashEquivalentsAndShortTermInvestments"
+_CASH_FEDERAL_FUNDS = "us-gaap:CashCashEquivalentsAndFederalFundsSold"
+_EPS = "us-gaap:EarningsPerShare"
+_EPS_CONTINUING = "us-gaap:IncomeLossFromContinuingOperationsPerDilutedShare"
+_NONINTEREST_INCOME = "us-gaap:NoninterestIncome"
+_INTEREST_INCOME = "us-gaap:InvestmentIncomeInterest"
+_OPERATING_INCOME = "us-gaap:OperatingIncomeLoss"
+_NONOPERATING = "us-gaap:NonoperatingIncomeExpense"
+_EXTINGUISHMENT = "us-gaap:GainsLossesOnExtinguishmentOfDebt"
+_OTHER_DEPRECIATION = "us-gaap:OtherDepreciationAndAmortization"
+_DEPRECIATION_NONPRODUCTION = "us-gaap:DepreciationNonproduction"
+# the candidates of the indicators, in the order of choice
+_REVENUE_FACTS = (
+    "us-gaap:Revenues",
+    "us-gaap:RegulatedAndUnregulatedOperatingRevenue",
+    "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax",
+    "us-gaap:RevenueFromContractWithCustomerIncludingAssessedTax",
+    "us-gaap:SalesRevenueNet",
+    "us-gaap:SalesRevenueGoodsNet",
+    "us-gaap:SalesRevenueServicesNet",
+    "us-gaap:RevenuesNetOfInterestExpense",
+    "us-gaap:HomeBuildingRevenue",
+    "us-gaap:HealthCareOrganizationRevenueNetOfPatientServiceRevenueProvisions",
+    "us-gaap:RefiningAndMarketingRevenue",
+    "us-gaap:OilAndGasSalesRevenue",
+    "us-gaap:SalesRevenueEnergyServices",
+)
+_NET_INCOME_FACTS = (_NET_INCOME, _NET_INCOME_COMMON, _PROFIT_LOSS)
+_INTEREST_EXPENSE_FACTS = (
+    _INTEREST_EXPENSE,
+    _INTEREST_EXPENSE_DEBT,
+    _INTEREST_EXPENSE_OPERATING,
+    _INTEREST_AND_DEBT_EXPENSE,
+)
+_CASH_FACTS = (_CASH_FACT, _CASH, _CASH_RESTRICTED, _CASH_SHORT_TERM, _CASH_FEDERAL_FUNDS)
+_CANDIDATE_LISTS = {
+    tag: tags
+    for tags in (_REVENUE_FACTS, _NET_INCOME_FACTS, _INTEREST_EXPENSE_FACTS, _CASH_FACTS)
+    for tag in tags
+}
+# built from the facts without segment, LTM from the year-to-date values
+_YEAR_TO_DATE_CANDIDATES = frozenset(
+    (
+        *_REVENUE_FACTS[1:],
+        _NET_INCOME_COMMON,
+        _PROFIT_LOSS,
+        _MINORITY_INCOME,
+        *_INTEREST_EXPENSE_FACTS[2:],
+    )
+)
+_YEAR_TO_DATE_FACTS = frozenset(
+    (
+        _REVENUE_FACTS[0],
+        _NET_INCOME,
+        "us-gaap:OperatingIncomeLoss",
+        _INCOME_BEFORE_TAXES_MI,
+        _INCOME_BEFORE_TAXES_EX,
+        _INCOME_TAX,
+        _INTEREST_EXPENSE,
+        "us-gaap:InterestExpenseNonoperating",
+        _INTEREST_EXPENSE_DEBT,
+        _NET_INTEREST,
+        "us-gaap:InterestIncomeExpenseNonoperatingNet",
+        "us-gaap:InvestmentIncomeInterest",
+    )
+)
+_LONG_TERM_DEBT_AND_LEASES = (
+    "us-gaap:LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities"
+)
+_DEBT_AND_LEASES = "us-gaap:DebtAndCapitalLeaseObligations"
+_DEBT_BALANCE_FACTS = (
+    "us-gaap:LongTermDebtAndCapitalLeaseObligations",
+    "us-gaap:LongTermDebtAndCapitalLeaseObligationsCurrent",
+    "us-gaap:LongTermDebtCurrent",
+    "us-gaap:LongTermDebtNoncurrent",
+    "us-gaap:CapitalLeaseObligationsCurrent",
+    "us-gaap:CapitalLeaseObligationsNoncurrent",
+    "us-gaap:FinanceLeaseLiabilityCurrent",
+    "us-gaap:FinanceLeaseLiabilityNoncurrent",
+    "us-gaap:ShortTermBorrowings",
+    "us-gaap:CommercialPaper",
+    "us-gaap:DebtCurrent",
+    "us-gaap:LongTermDebt",
+    "us-gaap:DebtLongtermAndShorttermCombinedAmount",
+    "us-gaap:ShortTermBankLoansAndNotesPayable",
+    "us-gaap:LinesOfCreditCurrent",
+    "us-gaap:OtherShortTermBorrowings",
+    _LONG_TERM_DEBT_AND_LEASES,
+    _DEBT_AND_LEASES,
+)
+_UNSECURED_DEBT = "us-gaap:UnsecuredDebt"
+# a balance line of its own beside the borrowings and the long-term debt
+_FHLB_ADVANCES = "us-gaap:AdvancesFromFederalHomeLoanBanks"
+# of a pair the second tag counts only where the first is zero
+_DEBT_NOTES_PAIRS = (
+    "us-gaap:SeniorNotes",
+    "us-gaap:SeniorLongTermNotes",
+    "us-gaap:ConvertibleDebt",
+    "us-gaap:ConvertibleDebtCurrent",
+)
+# the debt where the balance parts sum to zero
+_DEBT_NOTES_FACTS = (
+    "us-gaap:NotesPayable",
+    "us-gaap:ConvertibleLongTermNotesPayable",
+    "us-gaap:ConvertibleDebtNoncurrent",
+    "us-gaap:ConvertibleNotesPayableCurrent",
+    "us-gaap:UnsecuredLongTermDebt",
+    "us-gaap:LoansPayable",
+    "us-gaap:FederalHomeLoanBankAdvances",
+    "us-gaap:OtherBorrowings",
+    "us-gaap:SubordinatedDebt",
+    "us-gaap:JuniorSubordinatedNotes",
+    "us-gaap:WarehouseAgreementBorrowings",
+    _FHLB_ADVANCES,
+    "us-gaap:LongTermLineOfCredit",
+    _UNSECURED_DEBT,
+    *_DEBT_NOTES_PAIRS,
+)
+_DEBT_FACTS = frozenset((*_DEBT_BALANCE_FACTS, *_DEBT_NOTES_FACTS))
+_ORIGINAL_REPORT_TYPES = ("10-K", "10-Q")
+_SUCCESSOR_FACTS = {
+    _INTEREST_EXPENSE: "us-gaap:InterestExpenseNonoperating",
+    _NET_INTEREST: "us-gaap:InterestIncomeExpenseNonoperatingNet",
+}
+# the LTM series of these facts ends at the first 10-K that has neither the fact nor its successor
+_ENDING_FACTS = frozenset(
+    (_INCOME_BEFORE_TAXES_MI, _INCOME_BEFORE_TAXES_EX, _NET_INTEREST, _INTEREST_EXPENSE)
+)
+_ANNUAL_REPORT_FACT = "us-gaap:Assets"
+_INCOME_TAGS = (
+    _INCOME_BEFORE_TAXES_MI,
+    _INCOME_BEFORE_TAXES_EX,
+    _PROFIT_LOSS,
+    _NET_INCOME,
+    _INCOME_TAX,
+)
+# "<tag>:gap" is 1 where the tag holds the zero that ends its series
+_GAP_FIELDS = {
+    tag: f"{tag}:gap"
+    for tag in (
+        _INCOME_BEFORE_TAXES_MI,
+        _INCOME_BEFORE_TAXES_EX,
+        _NET_INCOME,
+        _INCOME_TAX,
+        _EQUITY_FULL,
+        _EQUITY,
+        _EPS_DILUTED,
+        _LIABILITIES,
+        _LIABILITIES_AND_EQUITY,
+        _NET_INTEREST,
+        *_REVENUE_FACTS,
+        *_NET_INCOME_FACTS,
+        *_INTEREST_EXPENSE_FACTS,
+        *_CASH_FACTS,
+    )
+}
+_GAP_TAGS = {field: tag for tag, field in _GAP_FIELDS.items()}
+# a fact is zero on the days of the reports where a sibling has a fact without segment and it
+# has none; for the minority interest the 10-K reports alone
+_SIBLING_REPORT_TYPES = {_MINORITY_INCOME: ("10-K",)}
+_INCOME_BEFORE_TAXES_FACTS = frozenset((_INCOME_BEFORE_TAXES_MI, _INCOME_BEFORE_TAXES_EX))
+_SIBLING_FACTS: dict[str, tuple[str, ...]] = {
+    _EQUITY_FULL: (_EQUITY,),
+    _INCOME_BEFORE_TAXES_MI: (_INCOME_BEFORE_TAXES_EX, _INCOME_TAX),
+    _INCOME_BEFORE_TAXES_EX: (_INCOME_BEFORE_TAXES_MI, _INCOME_TAX),
+    _MINORITY_INCOME: (_PROFIT_LOSS,),
+    **dict.fromkeys(_DEBT_BALANCE_FACTS, (_ANNUAL_REPORT_FACT,)),
+    **dict.fromkeys(_DEBT_NOTES_FACTS, (_ANNUAL_REPORT_FACT,)),
+}
 
+# not in the debt and not loaded by the indicators; balance facts for the indicators of the caller
+_OPERATING_LEASES = (
+    "us-gaap:OperatingLeaseLiabilityCurrent",
+    "us-gaap:OperatingLeaseLiabilityNoncurrent",
+)
 GLOBAL_ANNUAL_US_GAAPS: list[str] = [
     "us-gaap:GainsLossesOnExtinguishmentOfDebt",
     "us-gaap:Assets",
     "us-gaap:StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
     "us-gaap:StockholdersEquity",
-    "us-gaap:LongTermDebtAndCapitalLeaseObligationsCurrent",
-    "us-gaap:LongTermDebtAndCapitalLeaseObligations",
-    "us-gaap:ShortTermBorrowings",
-    "us-gaap:FinanceLeaseLiabilityCurrent",
-    "us-gaap:FinanceLeaseLiabilityNoncurrent",
-    "us-gaap:LongTermDebtCurrent",
-    "us-gaap:LongTermDebtNoncurrent",
-    "us-gaap:CapitalLeaseObligationsCurrent",
-    "us-gaap:CapitalLeaseObligationsNoncurrent",
-    "us-gaap:OperatingLeaseLiabilityCurrent",
-    "us-gaap:OperatingLeaseLiabilityNoncurrent",
-    "us-gaap:CommercialPaper",
+    *_DEBT_BALANCE_FACTS,
+    *_OPERATING_LEASES,
     "us-gaap:CashAndCashEquivalentsAtCarryingValue",
     "us-gaap:ShortTermInvestments",
     "us-gaap:AvailableForSaleSecuritiesCurrent",
     "us-gaap:MarketableSecuritiesCurrent",
+    "us-gaap:AvailableForSaleSecuritiesDebtSecuritiesCurrent",
     "us-gaap:Liabilities",
     "us-gaap:LiabilitiesAndStockholdersEquity",
     "dei:EntityCommonStockSharesOutstanding",
+    *_DEBT_NOTES_FACTS,
+    *_CASH_FACTS[1:],
 ]
+# the facts of the balance sheet: a report has them only for the day of its balance sheet
+_BALANCE_FACTS = frozenset(GLOBAL_ANNUAL_US_GAAPS) - {
+    _SHARES_FACT,
+    "us-gaap:GainsLossesOnExtinguishmentOfDebt",
+}
 
 GLOBAL_CUSTOM_LTM_US_GAAPS: dict[str, CustomLtmStrategy] = {
     "us-gaap:DepreciationAmortizationAndAccretionNet": IndicatorUtils.get_ltm_amortization,
@@ -77,29 +293,13 @@ GLOBAL_CUSTOM_LTM_US_GAAPS: dict[str, CustomLtmStrategy] = {
     "us-gaap:DepreciationDepletionAndAmortization": IndicatorUtils.get_ltm_amortization,
     "us-gaap:Depreciation": IndicatorUtils.get_ltm_amortization,
     "us-gaap:AmortizationOfIntangibleAssets": IndicatorUtils.get_ltm_amortization,
+    _OTHER_DEPRECIATION: IndicatorUtils.get_ltm_amortization,
+    _DEPRECIATION_NONPRODUCTION: IndicatorUtils.get_ltm_amortization,
 }
 
 FACT_GROUPS: dict[str, list[str]] = {
-    "debt": [
-        "us-gaap:LongTermDebtAndCapitalLeaseObligations",
-        "us-gaap:LongTermDebtAndCapitalLeaseObligationsCurrent",
-        "us-gaap:LongTermDebtCurrent",
-        "us-gaap:LongTermDebtNoncurrent",
-        "us-gaap:CapitalLeaseObligationsCurrent",
-        "us-gaap:CapitalLeaseObligationsNoncurrent",
-        "us-gaap:FinanceLeaseLiabilityCurrent",
-        "us-gaap:FinanceLeaseLiabilityNoncurrent",
-        "us-gaap:OperatingLeaseLiabilityCurrent",
-        "us-gaap:OperatingLeaseLiabilityNoncurrent",
-        "us-gaap:ShortTermBorrowings",
-        "us-gaap:CommercialPaper",
-    ],
-    "cash_equivalents": [
-        "us-gaap:CashAndCashEquivalentsAtCarryingValue",
-        "us-gaap:ShortTermInvestments",
-        "us-gaap:AvailableForSaleSecuritiesCurrent",
-        "us-gaap:MarketableSecuritiesCurrent",
-    ],
+    "debt": [*_DEBT_BALANCE_FACTS, *_DEBT_NOTES_FACTS],
+    "cash_equivalents": [_CASH_FACT, *_CASH_PART_FACTS, *_CASH_FACTS[1:]],
     "ebitda": [
         "us-gaap:OperatingIncomeLoss",
         "us-gaap:DepreciationAndAmortization",
@@ -107,6 +307,8 @@ FACT_GROUPS: dict[str, list[str]] = {
         "us-gaap:DepreciationDepletionAndAmortization",
         "us-gaap:Depreciation",
         "us-gaap:AmortizationOfIntangibleAssets",
+        _OTHER_DEPRECIATION,
+        _DEPRECIATION_NONPRODUCTION,
     ],
     "shares": ["dei:EntityCommonStockSharesOutstanding"],
     "equity": [
@@ -117,11 +319,16 @@ FACT_GROUPS: dict[str, list[str]] = {
         "us-gaap:IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
         "us-gaap:NetIncomeLoss",
         "us-gaap:IncomeTaxExpenseBenefit",
+        "us-gaap:IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+        _PROFIT_LOSS,
+        _NET_INCOME_COMMON,
     ],
     "interest": [
         "us-gaap:InvestmentIncomeInterest",
         "us-gaap:InterestExpense",
+        "us-gaap:InterestExpenseNonoperating",
         "us-gaap:InterestIncomeExpenseNet",
+        "us-gaap:InterestIncomeExpenseNonoperatingNet",
     ],
     "depreciation_and_amortization": [
         "us-gaap:DepreciationAndAmortization",
@@ -129,6 +336,8 @@ FACT_GROUPS: dict[str, list[str]] = {
         "us-gaap:DepreciationDepletionAndAmortization",
         "us-gaap:Depreciation",
         "us-gaap:AmortizationOfIntangibleAssets",
+        _OTHER_DEPRECIATION,
+        _DEPRECIATION_NONPRODUCTION,
     ],
 }
 
@@ -226,18 +435,33 @@ def get_computed_facts(
     data_name = stocks_market_data.name
     stocks_type = get_stocks_type_by_data_name(data_name if isinstance(data_name, str) else "")
     assets_with_ciks = load_list(min_date, max_date, stocks_type=stocks_type)
-    ciks = [_required_cik(asset) for asset in assets_with_ciks if asset["id"] in market_assets]
+    ciks = list(
+        dict.fromkeys(
+            _required_cik(asset) for asset in assets_with_ciks if asset["id"] in market_assets
+        )
+    )
+    specs = [builders[name] for name in names_to_load if name in builders]
+    concepts = list(dict.fromkeys(name for spec in specs for name in spec.get("concepts", ())))
     facts_names = list(
         dict.fromkeys(
-            fact for name in names_to_load if name in builders for fact in builders[name]["facts"]
+            (
+                *(fact for spec in specs for fact in spec["facts"]),
+                *(fact for name in concepts for fact in _FORMER_FACTS[name]),
+            )
         )
     )
 
-    computed_names = (
-        [*facts_names, SHARES_PERIOD_FIELD] if _SHARES_FACT in facts_names else facts_names
-    )
+    computed_names = [
+        *facts_names,
+        *([SHARES_PERIOD_FIELD] if _SHARES_FACT in facts_names else []),
+        *(_CONCEPT_FIELDS[name] for name in concepts),
+    ]
+    tag_names = _series_tags(facts_names, concepts)
     fundamental_data = initialize_fundamental_data(stocks_market_data, computed_names)
-    cik_asset = {_required_cik(asset): asset["id"] for asset in assets_with_ciks}
+    cik_assets: dict[str | None, list[str]] = {}
+    for asset in assets_with_ciks:
+        if asset["id"] in market_assets:
+            cik_assets.setdefault(_required_cik(asset), []).append(asset["id"])
 
     times = np.array(fundamental_data.coords["time"].values, dtype="datetime64[ns]")
     time_sorted = bool(np.all(times[1:] >= times[:-1]))
@@ -249,15 +473,46 @@ def get_computed_facts(
     )
 
     series = _iter_series(
-        _load_all_facts(ciks, facts_names, min_date, max_date),
+        _load_all_facts(ciks, _requested_facts(tag_names, time_period), min_date, max_date),
         facts_names,
-        cik_asset,
+        concepts,
+        cik_assets,
         time_period,
         build_period_strategy,
         build_instant_strategy,
     )
     _write_series(fundamental_data, series, times, run_ends, asset_targets)
     return fundamental_data
+
+
+def _series_tags(facts_names: list[str], concepts: list[str]) -> list[str]:
+    tags = [_GAP_TAGS.get(name, name) for name in facts_names]
+    tags += [tag for name in concepts for tag in _CONCEPTS[name].tags]
+    return list(dict.fromkeys(tags))
+
+
+def _indicator_tags(spec: IndicatorSpec) -> list[str]:
+    return _series_tags(spec["facts"], spec.get("concepts", []))
+
+
+def _requested_facts(facts_names: list[str], time_period: str) -> list[str]:
+    """With each fact, the facts its series is built with, so that the series does not depend
+    on the other requested facts."""
+    loaded = dict.fromkeys(facts_names)
+    for fact in facts_names:
+        loaded.update(dict.fromkeys(_SIBLING_FACTS.get(fact, ())))
+        loaded.update(dict.fromkeys(_CANDIDATE_LISTS.get(fact, ())))
+        if fact in GLOBAL_CUSTOM_LTM_US_GAAPS:
+            loaded.update(dict.fromkeys(GLOBAL_CUSTOM_LTM_US_GAAPS))
+        if fact in _SUCCESSOR_FACTS:
+            loaded[_SUCCESSOR_FACTS[fact]] = None
+        if fact in _CASH_PART_FACTS:  # the reports of the cash reset the parts
+            loaded.update(dict.fromkeys(_CASH_FACTS))
+    if any(fact in _BALANCE_FACTS for fact in facts_names) or (
+        time_period == "ltm" and any(fact in _ENDING_FACTS for fact in facts_names)
+    ):
+        loaded[_ANNUAL_REPORT_FACT] = None
+    return list(loaded)
 
 
 def _load_all_facts(
@@ -312,9 +567,154 @@ def _compute_series(
     return period.build_series_dict(facts)
 
 
+def _year_to_date_series(
+    named_by_fact: dict[str, list[SecFact]],
+    time_period: str,
+    build_period_strategy: PeriodStrategy,
+) -> dict[str, SeriesDict]:
+    series: dict[str, SeriesDict] = {}
+    default_strategy = build_period_strategy is IndicatorUtils.build_ltm_with_remove_gaps
+    for fact_name, named_reports in named_by_fact.items():
+        if time_period == "ltm" and fact_name in GLOBAL_CUSTOM_LTM_US_GAAPS:
+            # no gap zero: the amortization is not zero while another amortization is reported
+            series[fact_name] = IndicatorUtils.get_ltm_from_year_to_date(
+                named_reports, fill_gaps=False
+            )
+        elif fact_name in _YEAR_TO_DATE_CANDIDATES or fact_name in _YEAR_TO_DATE_FACTS:
+            if time_period == "ltm" and not default_strategy:
+                continue  # a strategy of the caller builds the LTM series (_compute_series)
+            if time_period == "ltm":
+                series[fact_name] = IndicatorUtils.get_ltm_from_year_to_date(named_reports)
+            else:
+                facts = IndicatorUtils.get_filtered(_without_segment(named_reports), [fact_name])
+                period = PeriodIndicatorBuilder(
+                    fact_name, [fact_name], True, time_period, build_period_strategy
+                )
+                series[fact_name] = period.build_series_dict(facts)
+    return series
+
+
+def _point_in_time_series(
+    fact_name: str,
+    year_to_date: dict[str, SeriesDict],
+    named_reports: list[SecFact],
+    by_segments: Callable[[], SeriesDict],
+) -> SeriesDict:
+    """The sums of the segments (by_segments) give the points before the first point by the facts
+    without segment of the fact or of another candidate of its list, and none from that day on:
+    no point depends on the reports after its day."""
+    own = year_to_date.get(fact_name)
+    if own is None:
+        return by_segments()
+    if fact_name in _YEAR_TO_DATE_CANDIDATES:
+        return own
+    starts = [
+        min(year_to_date[other])
+        for other in _fallback_list(fact_name)
+        if year_to_date.get(other)
+    ]
+    if not starts:
+        return by_segments()
+    start = min(starts)
+    if not any(fact["report_date"][:10] < start for fact in named_reports):
+        return own
+    before = {day: value for day, value in by_segments().items() if day[:10] < start}
+    return dict(sorted({**before, **own}.items()))
+
+
+def _fallback_list(fact_name: str) -> Sequence[str]:
+    if fact_name == _INTEREST_EXPENSE_DEBT:  # an indicator by itself: depends on no other tag
+        return (fact_name,)
+    if fact_name in GLOBAL_CUSTOM_LTM_US_GAAPS:
+        return tuple(GLOBAL_CUSTOM_LTM_US_GAAPS)
+    return _CANDIDATE_LISTS.get(fact_name, (fact_name,))
+
+
 def _instant_facts(fact_name: str, named_reports: list[SecFact]) -> list[SecFact]:
-    facts = IndicatorUtils.get_filtered(named_reports, [fact_name])
-    return [f for f in facts if "segment" not in f or f["segment"] is None]
+    return _without_segment(IndicatorUtils.get_filtered(named_reports, [fact_name]))
+
+
+def _in_usd(reports: list[SecFact]) -> list[SecFact]:
+    """Without the facts in another currency, where the tag has facts in USD."""
+
+    def unit(fact: SecFact) -> str:
+        return str(fact.get("unit") or "")
+
+    if not any(unit(fact) == _USD for fact in reports):
+        return reports
+    return [
+        fact
+        for fact in reports
+        if unit(fact) == _USD or not unit(fact).startswith(_CURRENCY_PREFIX)
+    ]
+
+
+def _without_old_comparatives(reports: list[SecFact]) -> list[SecFact]:
+    """Without the facts of the reports that give the tag only for a period long past."""
+
+    def day(text: str) -> datetime.date | None:
+        parts = text[:10].split("-")
+        if len(parts) != 3:  # the series builder rejects such a date with its own message
+            return None
+        year, month, number = (int(part) for part in parts)
+        return datetime.date(year, month, number)
+
+    newest: dict[str, datetime.date] = {}
+    for fact in _without_segment(reports):
+        period = fact["period"]
+        end = day(period[-1] if isinstance(period, list) else period) if period else None
+        if end:
+            key = str(fact["report_id"])
+            newest[key] = max(newest.get(key, datetime.date.min), end)
+
+    def comparative_only(fact: SecFact) -> bool:
+        last = newest.get(str(fact["report_id"]))
+        filed = day(fact["report_date"])
+        return bool(last and filed) and (filed - last).days > _COMPARATIVE_ONLY_DAYS
+
+    return [fact for fact in reports if not comparative_only(fact)]
+
+
+def _with_segment_totals(
+    reports: list[SecFact],
+    axis: str,
+    distinct: bool = False,
+    skip_reports: Collection[Hashable] = (),
+) -> list[SecFact]:
+    """A report that gives the tag by the members of the axis only gets a fact without segment:
+    their sum, or the largest member where it is the sum of the others (their parent).
+    With distinct, equal values are one member under two names."""
+    total_known = {
+        (str(fact["report_id"]), str(fact["period"])) for fact in _without_segment(reports)
+    }
+    classes: dict[tuple[str, str], list[SecFact]] = {}
+    for fact in reports:
+        segment = fact.get("segment")
+        key = (str(fact["report_id"]), str(fact["period"]))
+        if (
+            key not in total_known
+            and fact["report_id"] not in skip_reports
+            and fact["value"] is not None
+            and isinstance(segment, list)
+            and len(segment) == 1
+            and segment[0].get("dimension") == axis
+        ):
+            classes.setdefault(key, []).append(fact)
+
+    def total(facts: list[SecFact]) -> float:
+        values = [cast("float", fact["value"]) for fact in facts]
+        if not distinct:
+            return sum(values)
+        parts = sorted(set(values))
+        others = sum(parts[:-1])
+        parent = len(parts) > 2 and abs(parts[-1] - others) <= 0.001 * abs(parts[-1])
+        return parts[-1] if parent else others + parts[-1]
+
+    totals = [
+        cast("SecFact", {**facts[0], "segment": None, "value": total(facts)})
+        for facts in classes.values()
+    ]
+    return [*reports, *totals]
 
 
 def _shares_period_days(named_reports: list[SecFact]) -> SeriesDict:
@@ -326,42 +726,340 @@ def _shares_period_days(named_reports: list[SecFact]) -> SeriesDict:
     }
 
 
+def _report_days(fact_name: str, named_reports: list[SecFact]) -> set[str]:
+    builder = InstantIndicatorBuilder(fact_name, [fact_name], True)
+    return set(builder.build_period_dict(_instant_facts(fact_name, named_reports)))
+
+
+def _cash_part_resets(
+    facts_names: list[str], reports_by_name: dict[str, list[SecFact]]
+) -> dict[str, SeriesDict]:
+    """Zero for the parts of the cash on the days of the reports with a cash tag and without the
+    part: the part of the report before is not carried to the new cash."""
+    parts = [part for part in _CASH_PART_FACTS if part in facts_names]
+    if not parts:
+        return {}
+    cash_days: set[str] = set()
+    for tag in _CASH_FACTS:
+        cash_days |= _report_days(tag, reports_by_name.get(tag, []))
+    return {
+        part: {day: 0.0 for day in cash_days - _report_days(part, reports_by_name.get(part, []))}
+        for part in parts
+    }
+
+
+def _with_successor_facts(
+    fact_name: str, facts_names: list[str], reports_by_name: dict[str, list[SecFact]]
+) -> list[SecFact]:
+    facts = reports_by_name.get(fact_name, [])
+    successor = _SUCCESSOR_FACTS.get(fact_name)
+    if successor is None or successor not in facts_names:
+        return facts
+    reported = {fact["report_id"] for fact in _without_segment(facts)}
+    # a report with the fact in segments alone takes the successor facts without segment alone
+    in_segments = {fact["report_id"] for fact in facts} - reported
+    return facts + [
+        {**fact, "fact_name": fact_name}
+        for fact in reports_by_name.get(successor, [])
+        if fact["report_id"] not in reported
+        and (fact["report_id"] not in in_segments or fact.get("segment") is None)
+    ]
+
+
+def _balance_day_facts(reports_by_name: dict[str, list[SecFact]]) -> dict[str, list[SecFact]]:
+    """Without the comparative columns of the balance sheet: the day of the balance sheet of a
+    report is the latest end of its total assets without segment."""
+    balance_days: dict[str, str] = {}
+    for fact in _without_segment(reports_by_name.get(_ANNUAL_REPORT_FACT, [])):
+        period = fact["period"]
+        if isinstance(period, str):
+            balance_days[fact["report_id"]] = max(balance_days.get(fact["report_id"], ""), period)
+    return {
+        fact_name: (
+            [
+                fact
+                for fact in facts
+                if fact["report_id"] not in balance_days
+                or _period_key(fact)[-1] == balance_days[fact["report_id"]]
+            ]
+            if fact_name in _BALANCE_FACTS
+            else facts
+        )
+        for fact_name, facts in reports_by_name.items()
+    }
+
+
+def _annual_reports(named_reports: list[SecFact]) -> list[tuple[str, str]]:
+    return sorted(
+        {
+            (fact["report_date"][:10], fact["report_id"])
+            for fact in named_reports
+            if fact["report_type"] == "10-K"
+        }
+    )
+
+
+def _series_end_days(
+    series: SeriesDict, named_reports: list[SecFact], annual_reports: list[tuple[str, str]]
+) -> set[str]:
+    """Days of the 10-K reports that end the series: the first 10-K after a report with the fact
+    that does not have the fact, where the series holds a value other than zero up to that day."""
+    own_ids = {fact["report_id"] for fact in named_reports}
+    own_days = {fact["report_date"][:10] for fact in named_reports}
+    events = sorted(
+        [(day, False, "") for day in own_days]
+        + [(day, True, report_id) for day, report_id in annual_reports]
+    )
+    days = sorted(series)
+    end_days: set[str] = set()
+    reported = False
+    for day, is_annual, report_id in events:
+        if not is_annual:
+            reported = True
+        elif reported and report_id not in own_ids:
+            reported = False
+            position = bisect.bisect_left(days, day)
+            last = series[days[position - 1]] if position > 0 else None
+            if day not in series and last is not None and not np.isnan(last) and last != 0:
+                end_days.add(day)
+    return end_days
+
+
+def _gap_series(series: SeriesDict, gap_days: set[str]) -> SeriesDict:
+    """1 on the gap zeros of the series, 0 on its values; NaN where the value is missing,
+    so that the field is forward filled as the series is."""
+    return {
+        day: 1.0 if day in gap_days else (np.nan if value is None or np.isnan(value) else 0.0)
+        for day, value in series.items()
+    }
+
+
+def _filed_days(facts: Iterable[SecFact], report_types: Collection[str]) -> set[str]:
+    return {fact["report_date"][:10] for fact in facts if fact["report_type"] in report_types}
+
+
+def _segment_balance_days(
+    fact_name: str,
+    reports_by_name: dict[str, list[SecFact]],
+    all_by_name: dict[str, list[SecFact]],
+) -> set[str]:
+    """Days of the reports with the balance fact in segments alone at the day of their balance
+    sheet and without segment for an earlier day only (its comparative column): it is reported."""
+    if fact_name not in _BALANCE_FACTS:
+        return set()
+    in_segments = {
+        fact["report_id"]: fact["report_date"][:10]
+        for fact in reports_by_name.get(fact_name, [])
+        if fact.get("segment") is not None
+    }
+    earlier = {fact["report_id"] for fact in _without_segment(all_by_name.get(fact_name, []))}
+    return {day for report_id, day in in_segments.items() if report_id in earlier}
+
+
+def _sibling_zero_days(
+    fact_name: str,
+    series: SeriesDict,
+    reports_by_name: dict[str, list[SecFact]],
+    all_by_name: dict[str, list[SecFact]],
+) -> set[str]:
+    """Days of the reports where a sibling of the fact has a fact without segment and the fact
+    has none; for the income before taxes only after the first value of its series."""
+    siblings = _SIBLING_FACTS.get(fact_name, ())
+    if not siblings:
+        return set()
+    if fact_name in _INCOME_BEFORE_TAXES_FACTS:
+        reported = [
+            day for day, value in series.items() if value is not None and not np.isnan(value)
+        ]
+        if not reported:
+            return set()
+        first = min(reported)
+    else:
+        first = ""
+    own_days = {
+        fact["report_date"][:10] for fact in _without_segment(reports_by_name.get(fact_name, []))
+    } | _segment_balance_days(fact_name, reports_by_name, all_by_name)
+    sibling_days = _filed_days(
+        _without_segment(
+            fact for sibling in siblings for fact in reports_by_name.get(sibling, [])
+        ),
+        _SIBLING_REPORT_TYPES.get(fact_name, _ORIGINAL_REPORT_TYPES),
+    )
+    zero_days = {day for day in sibling_days - own_days if day not in series and day > first}
+    if fact_name not in _DEBT_FACTS:
+        return zero_days
+    # a debt tag given in the 10-K alone stays through the 10-Q that give no debt tag at all
+    quarterly = _filed_days(_without_segment(reports_by_name.get(fact_name, [])), ("10-Q",))
+    first_quarterly = min(quarterly, default=None)
+    debt_days = _filed_days(
+        _without_segment(
+            fact for name in _DEBT_FACTS for fact in reports_by_name.get(name, [])
+        ),
+        ("10-Q",),
+    )
+    annual_days = _filed_days(
+        _without_segment(
+            fact for sibling in siblings for fact in reports_by_name.get(sibling, [])
+        ),
+        ("10-K",),
+    )
+    return {
+        day
+        for day in zero_days
+        if day in annual_days
+        or day in debt_days
+        or (first_quarterly is not None and day > first_quarterly)
+    }
+
+
+def _candidate_stale_days(
+    fact_name: str,
+    series: SeriesDict,
+    named_reports: list[SecFact],
+    reports_by_name: dict[str, list[SecFact]],
+) -> set[str]:
+    """Days after the first point of the series of the reports where another candidate of the
+    list of the fact has a fact without segment and the fact has none, nor a point of the series."""
+    others = [
+        fact
+        for other in _CANDIDATE_LISTS.get(fact_name, ())
+        if other != fact_name
+        for fact in reports_by_name.get(other, [])
+    ]
+    if not others or not series:
+        return set()
+    first = min(series)
+    own_days = _filed_days(_without_segment(named_reports), _QF_REPORT_TYPES)
+    return {
+        day
+        for day in _filed_days(_without_segment(others), _QF_REPORT_TYPES) - own_days
+        if day > first and day not in series
+    }
+
+
 def _iter_series(
     all_facts: Iterable[tuple[str, list[SecFact]]],
     facts_names: list[str],
-    cik_asset: dict[str | None, str],
+    concepts: list[str],
+    cik_assets: dict[str | None, list[str]],
     time_period: str,
     build_period_strategy: PeriodStrategy,
     build_instant_strategy: InstantStrategy,
 ) -> Generator[tuple[str, str, SeriesDict]]:
+    tag_names = _series_tags(facts_names, concepts)
+    loaded_names = _requested_facts(tag_names, time_period)
     for cik_reports in all_facts:
-        asset_name = cik_asset.get(cik_reports[0])
-        if asset_name is None:
+        asset_names = cik_assets.get(cik_reports[0])
+        if not asset_names:
             continue
 
-        reports_by_name: dict[str, list[SecFact]] = {}
+        all_by_name: dict[str, list[SecFact]] = {}
         for report in cik_reports[1]:
-            reports_by_name.setdefault(report["fact_name"], []).append(report)
+            all_by_name.setdefault(report["fact_name"], []).append(report)
+        all_by_name = {
+            name: _without_old_comparatives(_in_usd(reports))
+            for name, reports in all_by_name.items()
+        }
+        if _SHARES_FACT in all_by_name:
+            all_by_name[_SHARES_FACT] = _with_segment_totals(
+                all_by_name[_SHARES_FACT], _CLASS_OF_STOCK_AXIS
+            )
+        for name in _DEBT_FACTS & all_by_name.keys():
+            for axis in (_PRODUCT_AXIS, _BUSINESS_SEGMENTS_AXIS):
+                all_by_name[name] = _with_segment_totals(all_by_name[name], axis, distinct=True)
+        with_revenue = {
+            fact["report_id"]
+            for name in _REVENUE_FACTS
+            for fact in _without_segment(all_by_name.get(name, []))
+        }
+        for name in _REVENUE_FACTS:
+            if name in all_by_name:
+                all_by_name[name] = _with_segment_totals(
+                    all_by_name[name], _PRODUCT_AXIS, distinct=True, skip_reports=with_revenue
+                )
+        reports_by_name = _balance_day_facts(all_by_name)
 
-        for fact_name in facts_names:
-            yield (
-                asset_name,
-                fact_name,
-                _compute_series(
+        resets = _cash_part_resets(tag_names, reports_by_name)
+        annual_reports = _annual_reports(reports_by_name.get(_ANNUAL_REPORT_FACT, []))
+        named_by_fact = {
+            fact_name: _with_successor_facts(fact_name, loaded_names, reports_by_name)
+            for fact_name in loaded_names
+        }
+        year_to_date = _year_to_date_series(named_by_fact, time_period, build_period_strategy)
+        tag_series: dict[str, SeriesDict] = {}
+        tag_gaps: dict[str, SeriesDict] = {}
+        for fact_name in tag_names:
+            named_reports = named_by_fact[fact_name]
+
+            def by_segments(
+                fact_name: str = fact_name,
+                reports: list[SecFact] = cik_reports[1],
+                named_reports: list[SecFact] = named_reports,
+            ) -> SeriesDict:
+                return _compute_series(
                     fact_name,
-                    cik_reports[1],
-                    reports_by_name.get(fact_name, []),
+                    reports,
+                    named_reports,
                     time_period,
                     build_period_strategy,
                     build_instant_strategy,
-                ),
-            )
-            if fact_name == _SHARES_FACT:
-                yield (
-                    asset_name,
-                    SHARES_PERIOD_FIELD,
-                    _shares_period_days(reports_by_name.get(fact_name, [])),
                 )
+
+            series = _point_in_time_series(fact_name, year_to_date, named_reports, by_segments)
+            if resets.get(fact_name):
+                series = dict(sorted({**series, **resets[fact_name]}.items()))
+            gap_days = IndicatorUtils.gap_zero_days(series) if fact_name in _GAP_FIELDS else set()
+            end_days = (
+                _series_end_days(series, named_reports, annual_reports)
+                if time_period == "ltm" and fact_name in _ENDING_FACTS
+                else set()
+            )
+            if end_days:
+                series = dict(sorted({**series, **dict.fromkeys(end_days, 0.0)}.items()))
+                gap_days |= end_days
+            zero_days = _sibling_zero_days(fact_name, series, reports_by_name, all_by_name)
+            if zero_days:
+                series = dict(sorted({**series, **dict.fromkeys(zero_days, 0.0)}.items()))
+                if fact_name in _GAP_FIELDS:
+                    gap_days |= zero_days
+            tag_series[fact_name] = series
+            if fact_name in _GAP_FIELDS:
+                stale_days = _candidate_stale_days(
+                    fact_name, series, named_reports, reports_by_name
+                )
+                gaps = {**_gap_series(series, gap_days), **dict.fromkeys(stale_days, 1.0)}
+                tag_gaps[fact_name] = dict(sorted(gaps.items()))
+
+        fields: list[tuple[str, SeriesDict]] = []
+        for fact_name in facts_names:
+            if fact_name in _GAP_TAGS:
+                fields.append((fact_name, tag_gaps[_GAP_TAGS[fact_name]]))
+                continue
+            fields.append((fact_name, tag_series[fact_name]))
+            if fact_name == _SHARES_FACT:
+                fields.append(
+                    (SHARES_PERIOD_FIELD, _shares_period_days(reports_by_name.get(fact_name, [])))
+                )
+        if concepts:
+            frame = _DayFrame(tag_series, tag_gaps)
+            for name in concepts:
+                values = _CONCEPTS[name].build(frame)
+                fields.append((_CONCEPT_FIELDS[name], frame.series(values)))
+        # share classes of one company are several assets of one CIK
+        for asset_name in asset_names:
+            for field_name, series in fields:
+                yield (asset_name, field_name, series)
+
+
+def _first(item: tuple[np.datetime64, float | None]) -> np.datetime64:
+    return item[0]
+
+
+def _moment(date: str) -> np.datetime64:
+    try:
+        return np.datetime64(date)
+    except ValueError:  # dates numpy does not parse, e.g. "2020-2-5", as pandas did before
+        return pd.Timestamp(date).to_datetime64()
 
 
 def _write_series(
@@ -381,13 +1079,12 @@ def _write_series(
     field_idx: list[int] = []
     written: list[float | None] = []
     for asset_name, fact_name, points in series:
-        for date, value in points.items():
-            if run_ends is None:
-                raise KeyError(date)
-            try:
-                moment = np.datetime64(date)
-            except ValueError:  # dates numpy does not parse, e.g. "2020-2-5", as pandas did before
-                moment = pd.Timestamp(date).to_datetime64()
+        if points and run_ends is None:
+            raise KeyError(next(iter(points)))
+        # in the order of the days: of the points of one cell of the axis the latest stays
+        for moment, value in sorted(
+            ((_moment(date), value) for date, value in points.items()), key=_first
+        ):
             start = int(np.searchsorted(times, moment, side="left"))
             if start == len(times):
                 continue
@@ -470,50 +1167,417 @@ def _filled_sum(first: xr.DataArray, *rest: xr.DataArray) -> xr.DataArray:
     return total
 
 
-def build_equity(fundamental_facts: xr.DataArray) -> xr.DataArray:
-    equity_full = fundamental_facts.sel(
-        field="us-gaap:StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+_Values = npt.NDArray[np.float64]
+_Flags = npt.NDArray[np.bool_]
+
+
+class _Frame(Protocol):
+    def value(self, tag: str) -> _Values: ...
+
+    def gap(self, tag: str) -> _Flags: ...
+
+
+class _DayFrame:
+    def __init__(self, series: dict[str, SeriesDict], gaps: dict[str, SeriesDict]) -> None:
+        moments = {
+            day: _moment(day) for points in (*series.values(), *gaps.values()) for day in points
+        }
+        self._days: list[str] = sorted(moments, key=moments.__getitem__)
+        self._positions: dict[str, int] = {day: position for position, day in enumerate(self._days)}
+        self._series: dict[str, SeriesDict] = series
+        self._gaps: dict[str, SeriesDict] = gaps
+
+    def _filled(self, points: SeriesDict) -> _Values:
+        values = np.full(len(self._days), np.nan)
+        for day, value in points.items():
+            if value is not None:
+                values[self._positions[day]] = value
+        known = np.where(np.isnan(values), 0, np.arange(len(values)))
+        return values[np.maximum.accumulate(known)]
+
+    def value(self, tag: str) -> _Values:
+        return self._filled(self._series.get(tag, {}))
+
+    def gap(self, tag: str) -> _Flags:
+        return self._filled(self._gaps.get(tag, {})) == 1
+
+    def series(self, values: _Values) -> SeriesDict:
+        return {
+            day: float(value)
+            for day, value in zip(self._days, values.tolist(), strict=True)
+            if not np.isnan(value)
+        }
+
+
+class _CubeFrame:
+    """The fields of a cube of facts; a tag or a gap field the cube does not have is empty."""
+
+    def __init__(self, cube: xr.DataArray) -> None:
+        self._cube: xr.DataArray = cube
+        self._fields: set[object] = set(cube.coords["field"].values.tolist())
+        self._template: xr.DataArray = cube.isel(field=0, drop=True)
+
+    def value(self, tag: str) -> _Values:
+        if tag not in self._fields:
+            return np.full(self._template.shape, np.nan)
+        return np.asarray(self._cube.sel(field=tag).values, dtype=np.float64)
+
+    def gap(self, tag: str) -> _Flags:
+        if _GAP_FIELDS[tag] not in self._fields:
+            return np.zeros(self._template.shape, dtype=np.bool_)
+        return np.asarray(self._cube.sel(field=_GAP_FIELDS[tag]).values == 1)
+
+    def wrap(self, values: _Values) -> xr.DataArray:
+        return self._template.copy(data=values)
+
+
+class _Reported(NamedTuple):
+    value: _Values
+    gap: _Flags
+
+
+def _reported(frame: _Frame, tag: str) -> _Reported:
+    return _Reported(frame.value(tag), frame.gap(tag))
+
+
+def _zero_filled(values: _Values) -> _Values:
+    return np.where(np.isnan(values), 0.0, values)
+
+
+def _first_known(*candidates: _Values) -> _Values:
+    result = candidates[-1]
+    for candidate in reversed(candidates[:-1]):
+        result = np.where(np.isnan(candidate), result, candidate)
+    return result
+
+
+def _first_reported(*candidates: _Reported, hold_stale: bool = False) -> _Reported:
+    """The first candidate with a value that is not a gap zero; without one, the first candidate,
+    or a gap zero where it has no value and any candidate is a gap zero. With hold_stale, the
+    last value of a candidate marked as a gap is kept until another candidate has a value."""
+    first = candidates[0]
+    any_gap = first.gap
+    for candidate in candidates[1:]:
+        any_gap = any_gap | candidate.gap
+    ended = np.isnan(first.value) & any_gap
+    value, gap = np.where(ended, 0.0, first.value), first.gap | ended
+    if hold_stale:
+        for candidate in reversed(candidates):
+            stale = candidate.gap & ~np.isnan(candidate.value) & (candidate.value != 0)
+            value = np.where(stale, candidate.value, value)
+    for candidate in reversed(candidates):
+        usable = ~candidate.gap & ~np.isnan(candidate.value)
+        value = np.where(usable, candidate.value, value)
+        gap = gap & ~usable
+    return _Reported(value, gap)
+
+
+def _first_of(frame: _Frame, tags: Iterable[str]) -> _Values:
+    return _first_reported(*(_reported(frame, tag) for tag in tags), hold_stale=True).value
+
+
+def _revenue(frame: _Frame) -> _Values:
+    """Without the Revenues tag, the revenue of a bank: the net interest income and the noninterest
+    income (its revenue from contracts is a part of the noninterest income)."""
+    revenue = _first_reported(*(_reported(frame, tag) for tag in _REVENUE_FACTS), hold_stale=True)
+    bank = frame.value(_NET_INTEREST) + frame.value(_NONINTEREST_INCOME)
+    total = _reported(frame, _REVENUE_FACTS[0])
+    missing = np.isnan(total.value) | total.gap
+    return np.where(missing & ~np.isnan(bank) & (bank != 0), bank, revenue.value)
+
+
+def _interest_expense(frame: _Frame) -> _Values:
+    """Where the reports give no expense tag (its last value is not held then): the expense in
+    the net interest line, the interest income less the net."""
+    expense = _first_reported(
+        *(_reported(frame, tag) for tag in _INTEREST_EXPENSE_FACTS), hold_stale=True
     )
-    equity_simple = fundamental_facts.sel(field="us-gaap:StockholdersEquity")
-    return _first_valid(equity_full, equity_simple)
+    net = _zero_filled(frame.value(_NET_INTEREST))
+    in_net = _zero_filled(frame.value(_INTEREST_INCOME)) - net
+    from_net = (net != 0) & (in_net > 0) & ((_zero_filled(expense.value) == 0) | expense.gap)
+    return np.where(from_net, in_net, expense.value)
+
+
+def _equity(frame: _Frame) -> _Reported:
+    """The equity with the minority interest, except where it is negative and the equity of the
+    parent positive; else the equity of the parent."""
+    full = _reported(frame, _EQUITY_FULL)
+    equity = _reported(frame, _EQUITY)
+    wrong_sign = (full.value < 0) & (equity.value > 0)
+    full = _Reported(np.where(wrong_sign, np.nan, full.value), full.gap & ~wrong_sign)
+    return _first_reported(full, equity)
+
+
+def _plus_tax(frame: _Frame, income: _Reported) -> _Reported:
+    income_tax = _reported(frame, _INCOME_TAX)
+    return _Reported(income.value + income_tax.value, income.gap | income_tax.gap)
+
+
+def _income_before_taxes(frame: _Frame, *order: str) -> _Values:
+    return _first_reported(
+        *(_reported(frame, tag) for tag in order),
+        _plus_tax(frame, _reported(frame, _PROFIT_LOSS)),
+        _plus_tax(frame, _reported(frame, _NET_INCOME)),
+    ).value
+
+
+def _liabilities(frame: _Frame) -> _Values:
+    total = _reported(frame, _LIABILITIES_AND_EQUITY)
+    equity = _equity(frame)
+    computed = _Reported(total.value - equity.value, total.gap | equity.gap)
+    return _first_reported(_reported(frame, _LIABILITIES), computed).value
+
+
+def _net_income(frame: _Frame) -> _Values:
+    profit = _reported(frame, _PROFIT_LOSS)
+    minority = _zero_filled(frame.value(_MINORITY_INCOME))
+    return _first_reported(
+        _reported(frame, _NET_INCOME),
+        _reported(frame, _NET_INCOME_COMMON),
+        _Reported(profit.value - minority, profit.gap),
+    ).value
+
+
+def _eps(frame: _Frame) -> _Values:
+    diluted = _reported(frame, _EPS_DILUTED)
+    return _first_known(
+        np.where(diluted.gap, np.nan, diluted.value),
+        frame.value(_EPS),
+        frame.value(_EPS_CONTINUING),
+        diluted.value,
+    )
+
+
+def _net_interest(frame: _Frame) -> _Values:
+    """The net interest; where its series has ended, interest income less a nonzero expense."""
+    net = _reported(frame, _NET_INTEREST)
+    expense = frame.value(_INTEREST_EXPENSE)
+    computed = np.where(
+        _zero_filled(expense) != 0, _zero_filled(frame.value(_INTEREST_INCOME)) - expense, np.nan
+    )
+    return np.where(net.gap, _first_known(computed, net.value), net.value)
+
+
+def _gross_interest(frame: _Frame) -> _Values:
+    expense = _zero_filled(frame.value(_INTEREST_EXPENSE))
+    net = _zero_filled(frame.value(_NET_INTEREST))
+    income = _zero_filled(frame.value(_INTEREST_INCOME))
+    return np.where(expense != 0, expense, np.where(net != 0, income - net, 0.0))
+
+
+def _non_operating(frame: _Frame) -> _Values:
+    reported = _first_reported(
+        _reported(frame, _INCOME_BEFORE_TAXES_MI), _reported(frame, _INCOME_BEFORE_TAXES_EX)
+    )
+    return _first_known(
+        np.where(reported.gap, np.nan, reported.value) - frame.value(_OPERATING_INCOME),
+        frame.value(_NONOPERATING),
+        _zero_filled(frame.value(_NET_INTEREST)) + _zero_filled(frame.value(_EXTINGUISHMENT)),
+    )
+
+
+def _cash_full(frame: _Frame) -> _Values:
+    """The parts are not added to the cash that includes the short-term investments."""
+    usable = [
+        ~reported.gap & ~np.isnan(reported.value)
+        for reported in (_reported(frame, tag) for tag in _CASH_FACTS)
+    ]
+    position = _CASH_FACTS.index(_CASH_SHORT_TERM)
+    included = usable[position]
+    for earlier in usable[:position]:
+        included = included & ~earlier
+    total = _zero_filled(_first_of(frame, _CASH_FACTS))
+    for part in _CASH_PART_FACTS:
+        total = total + np.where(included, 0.0, _zero_filled(frame.value(part)))
+    return total
+
+
+class _Concept(NamedTuple):
+    build: Callable[[_Frame], _Values]
+    tags: tuple[str, ...]
+
+
+# computed for each company on the days of its reports, written as the field _CONCEPT_FIELDS[name]
+_CONCEPTS: dict[str, _Concept] = {
+    "revenue": _Concept(_revenue, (*_REVENUE_FACTS, _NET_INTEREST, _NONINTEREST_INCOME)),
+    "interest_expense": _Concept(
+        _interest_expense,
+        (
+            *_INTEREST_EXPENSE_FACTS,
+            _NET_INTEREST,
+            _INTEREST_INCOME,
+        ),
+    ),
+    "cash": _Concept(lambda frame: _first_of(frame, _CASH_FACTS), _CASH_FACTS),
+    "cash_full": _Concept(_cash_full, (*_CASH_FACTS, *_CASH_PART_FACTS)),
+    "equity": _Concept(lambda frame: _equity(frame).value, (_EQUITY_FULL, _EQUITY)),
+    "liabilities": _Concept(
+        _liabilities, (_LIABILITIES, _LIABILITIES_AND_EQUITY, _EQUITY_FULL, _EQUITY)
+    ),
+    "net_income": _Concept(_net_income, (*_NET_INCOME_FACTS, _MINORITY_INCOME)),
+    "income_before_taxes": _Concept(
+        lambda frame: _income_before_taxes(
+            frame, _INCOME_BEFORE_TAXES_MI, _INCOME_BEFORE_TAXES_EX
+        ),
+        _INCOME_TAGS,
+    ),
+    "income_before_income_taxes": _Concept(
+        lambda frame: _income_before_taxes(
+            frame, _INCOME_BEFORE_TAXES_EX, _INCOME_BEFORE_TAXES_MI
+        ),
+        _INCOME_TAGS,
+    ),
+    "eps": _Concept(_eps, (_EPS_DILUTED, _EPS, _EPS_CONTINUING)),
+    "net_interest": _Concept(_net_interest, (_NET_INTEREST, _INTEREST_EXPENSE, _INTEREST_INCOME)),
+    "gross_interest": _Concept(
+        _gross_interest, (_INTEREST_EXPENSE, _NET_INTEREST, _INTEREST_INCOME)
+    ),
+    "non_operating": _Concept(
+        _non_operating,
+        (
+            _INCOME_BEFORE_TAXES_MI,
+            _INCOME_BEFORE_TAXES_EX,
+            _OPERATING_INCOME,
+            _NONOPERATING,
+            _NET_INTEREST,
+            _EXTINGUISHMENT,
+        ),
+    ),
+}
+_CONCEPT_FIELDS = {name: f"concept:{name}" for name in _CONCEPTS}
+# the tags the indicators listed before the concepts: get_computed_facts still returns their fields
+_FORMER_FACTS: dict[str, tuple[str, ...]] = {
+    "revenue": ("us-gaap:Revenues",),
+    "interest_expense": (_INTEREST_EXPENSE,),
+    "cash": (_CASH_FACT,),
+    "cash_full": (_CASH_FACT, *_CASH_PART_FACTS[:3]),
+    "equity": (_EQUITY_FULL, _EQUITY),
+    "liabilities": (_EQUITY_FULL, _EQUITY, _LIABILITIES, _LIABILITIES_AND_EQUITY),
+    "net_income": ("us-gaap:NetIncomeLoss",),
+    "income_before_taxes": (_INCOME_BEFORE_TAXES_MI, "us-gaap:NetIncomeLoss", _INCOME_TAX),
+    "income_before_income_taxes": (_INCOME_BEFORE_TAXES_EX,),
+    "eps": (_EPS_DILUTED, _EPS),
+    "net_interest": (_NET_INTEREST,),
+    "gross_interest": (_INTEREST_INCOME, _INTEREST_EXPENSE, _NET_INTEREST),
+    "non_operating": (_NONOPERATING, _EXTINGUISHMENT, _INTEREST_INCOME),
+}
+
+
+def _concept(fundamental_facts: xr.DataArray, name: str) -> xr.DataArray:
+    field = _CONCEPT_FIELDS[name]
+    if field in fundamental_facts.coords["field"].values:
+        return fundamental_facts.sel(field=field)
+    frame = _CubeFrame(fundamental_facts)
+    return frame.wrap(_CONCEPTS[name].build(frame))
+
+
+def build_equity(fundamental_facts: xr.DataArray) -> xr.DataArray:
+    return _concept(fundamental_facts, "equity")
+
+
+def _nonzero_or(value: xr.DataArray, other: xr.DataArray) -> xr.DataArray:
+    return value.where(value != 0, other)
 
 
 def build_debt(fundamental_facts: xr.DataArray) -> xr.DataArray:
-    primary_metrics = [
-        "us-gaap:LongTermDebtAndCapitalLeaseObligationsCurrent",
-        "us-gaap:LongTermDebtAndCapitalLeaseObligations",
-    ]
-
-    secondary_metrics = [
-        "us-gaap:ShortTermBorrowings",
-        "us-gaap:FinanceLeaseLiabilityCurrent",
-        "us-gaap:FinanceLeaseLiabilityNoncurrent",
-        "us-gaap:LongTermDebtCurrent",
-        "us-gaap:LongTermDebtNoncurrent",
-        "us-gaap:CapitalLeaseObligationsCurrent",
-        "us-gaap:CapitalLeaseObligationsNoncurrent",
-        "us-gaap:OperatingLeaseLiabilityCurrent",
-        "us-gaap:OperatingLeaseLiabilityNoncurrent",
-        "us-gaap:CommercialPaper",
-    ]
+    """Borrowings and finance leases, without the operating leases."""
 
     def filled(metric: str) -> xr.DataArray:
-        return fundamental_facts.sel(field=metric).fillna(0)
+        return fundamental_facts.sel(field=metric).drop_vars("field").fillna(0)
 
-    mix_current = filled(primary_metrics[0])
-    mix_non_current = filled(primary_metrics[1])
-
-    other_debts = sum(filled(metric) for metric in secondary_metrics)
-
-    is_valid_debt = mix_current + mix_non_current != 0
-    combined_primary = (
-        mix_current
-        + mix_non_current
-        + filled("us-gaap:ShortTermBorrowings")
-        + filled("us-gaap:CommercialPaper")
+    short_borrowings = filled("us-gaap:ShortTermBorrowings")
+    lines = filled("us-gaap:LinesOfCreditCurrent")
+    other_short = _nonzero_or(
+        filled("us-gaap:ShortTermBankLoansAndNotesPayable"),
+        filled("us-gaap:OtherShortTermBorrowings"),
     )
+    # the lines of credit not above the short-term borrowings are a part of them
+    lines_apart = lines.where(~((short_borrowings >= lines) & (lines > 0)), 0.0)
+    short = _nonzero_or(short_borrowings, other_short) + lines_apart
+    paper = filled("us-gaap:CommercialPaper")
+    paper = paper.where(~((short >= paper) & (paper > 0)), 0.0)
+    mixed_current = filled("us-gaap:LongTermDebtAndCapitalLeaseObligationsCurrent")
+    mixed_noncurrent = filled("us-gaap:LongTermDebtAndCapitalLeaseObligations")
+    long_term_current = filled("us-gaap:LongTermDebtCurrent")
+    long_term_noncurrent = filled("us-gaap:LongTermDebtNoncurrent")
+    # the current long-term debt equal to the short-term borrowings is the same line
+    same_line = (
+        (short_borrowings > 0) & (long_term_current == short_borrowings) & (mixed_current == 0)
+    )
+    lease_current = _nonzero_or(
+        filled("us-gaap:FinanceLeaseLiabilityCurrent"),
+        filled("us-gaap:CapitalLeaseObligationsCurrent"),
+    )
+    lease_noncurrent = _nonzero_or(
+        filled("us-gaap:FinanceLeaseLiabilityNoncurrent"),
+        filled("us-gaap:CapitalLeaseObligationsNoncurrent"),
+    )
+    current = _nonzero_or(
+        mixed_current, long_term_current.where(~same_line, 0.0) + lease_current
+    )
+    noncurrent = _nonzero_or(mixed_noncurrent, long_term_noncurrent + lease_noncurrent)
 
-    return combined_primary.where(is_valid_debt, other_debts)
+    no_current = (mixed_current == 0) & (long_term_current == 0) & (short == 0) & (paper == 0)
+    debt_current = filled("us-gaap:DebtCurrent")
+    current = current.where(~no_current | (debt_current == 0), debt_current)
+    no_noncurrent = (mixed_noncurrent == 0) & (long_term_noncurrent == 0)
+    long_term = filled("us-gaap:LongTermDebt")
+    # LongTermDebt includes its current part, which is in the current debt: the rest is noncurrent
+    current_part = _nonzero_or(long_term_current, mixed_current)
+    long_term_noncurrent_part = (long_term - current_part).clip(min=0)
+    combined = fundamental_facts.sel(
+        field="us-gaap:DebtLongtermAndShorttermCombinedAmount"
+    ).drop_vars("field")
+    # the combined debt equal to LongTermDebt with the current part: LongTermDebt is noncurrent
+    apart = (long_term != 0) & (abs(combined - long_term - current_part) <= 0.005 * long_term)
+    long_term_noncurrent_part = long_term_noncurrent_part.where(~apart, long_term)
+    noncurrent = noncurrent.where(
+        ~no_noncurrent | (long_term == 0), long_term_noncurrent_part + lease_noncurrent
+    )
+    whole_current = (
+        (debt_current != 0)
+        & (debt_current >= mixed_current)
+        & (debt_current >= long_term_current)
+        & (debt_current >= short)
+        & (debt_current >= paper)
+    )
+    current = current.where(~whole_current, debt_current)
+    no_long_term = (current == 0) & (noncurrent == 0)
+    noncurrent = noncurrent.where(~no_long_term, filled(_LONG_TERM_DEBT_AND_LEASES))
+    short = short.where(~whole_current, 0.0)
+    paper = paper.where(~whole_current, 0.0)
+
+    debt = current + noncurrent + short + paper
+    lines_only = (lines != 0) & (debt == lines)
+    debt = debt.where((debt != 0) | combined.isnull(), combined)
+    # the lines alone give way to the combined debt where it is filed (not its sibling zero)
+    lines_combined = lines_only & (combined.fillna(0) != 0)
+    debt = debt.where(~lines_combined, combined)
+    debt = _nonzero_or(debt, filled(_DEBT_AND_LEASES))
+    paired = [filled(metric).clip(min=0) for metric in _DEBT_NOTES_PAIRS]
+    unsecured = filled(_UNSECURED_DEBT)
+    # the unsecured debt not above the notes payable is a part of them
+    unsecured = unsecured.where(unsecured > filled("us-gaap:NotesPayable"), 0.0)
+    notes = _filled_sum(
+        unsecured,
+        *(
+            filled(metric).clip(min=0)
+            for metric in _DEBT_NOTES_FACTS
+            if metric not in (*_DEBT_NOTES_PAIRS, _UNSECURED_DEBT, _FHLB_ADVANCES)
+        ),
+        *(_nonzero_or(first, second) for first, second in zip(paired[::2], paired[1::2])),
+    )
+    debt = _nonzero_or(debt, notes).where(~lines_only | lines_combined, notes + lines)
+    # the notes payable above the debt of the other tags are the balance line, the rest its detail
+    notes_payable = filled("us-gaap:NotesPayable")
+    debt = debt.where(notes_payable <= 1.01 * debt, notes_payable)
+    advances = filled(_FHLB_ADVANCES).clip(min=0)
+    # the debt equal to the advances with the notes and the other borrowings holds the advances
+    parts = advances + sum(
+        filled(metric).clip(min=0)
+        for metric in ("us-gaap:SeniorNotes", "us-gaap:SubordinatedDebt", "us-gaap:OtherBorrowings")
+    )
+    return debt + advances.where(abs(debt - parts) > 0.01 * debt, 0.0)
 
 
 def build_net_debt(fundamental_facts: xr.DataArray) -> xr.DataArray:
@@ -536,13 +1600,11 @@ def build_assets(fundamental_facts: xr.DataArray) -> xr.DataArray:
 
 
 def build_revenues(fundamental_facts: xr.DataArray) -> xr.DataArray:
-    return fundamental_facts.sel(field="us-gaap:Revenues")
+    return _concept(fundamental_facts, "revenue")
 
 
 def build_income_before_income_taxes(fundamental_facts: xr.DataArray) -> xr.DataArray:
-    return fundamental_facts.sel(
-        field="us-gaap:IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
-    )
+    return _concept(fundamental_facts, "income_before_income_taxes")
 
 
 def build_operating_income(fundamental_facts: xr.DataArray) -> xr.DataArray:
@@ -554,11 +1616,11 @@ def build_income_interest(fundamental_facts: xr.DataArray) -> xr.DataArray:
 
 
 def build_interest_expense(fundamental_facts: xr.DataArray) -> xr.DataArray:
-    return fundamental_facts.sel(field="us-gaap:InterestExpense")
+    return _concept(fundamental_facts, "interest_expense")
 
 
 def build_interest_expense_debt(fundamental_facts: xr.DataArray) -> xr.DataArray:
-    return fundamental_facts.sel(field="us-gaap:InterestExpenseDebt")
+    return fundamental_facts.sel(field=_INTEREST_EXPENSE_DEBT)
 
 
 def build_interest_expense_capital_lease(fundamental_facts: xr.DataArray) -> xr.DataArray:
@@ -566,7 +1628,7 @@ def build_interest_expense_capital_lease(fundamental_facts: xr.DataArray) -> xr.
 
 
 def build_interest_income_expense_net(fundamental_facts: xr.DataArray) -> xr.DataArray:
-    return fundamental_facts.sel(field="us-gaap:InterestIncomeExpenseNet")
+    return _concept(fundamental_facts, "net_interest")
 
 
 def build_other_nonoperating_income_expense(fundamental_facts: xr.DataArray) -> xr.DataArray:
@@ -578,7 +1640,7 @@ def build_nonoperating_income_expense(fundamental_facts: xr.DataArray) -> xr.Dat
 
 
 def build_cash_and_cash_equivalents(fundamental_facts: xr.DataArray) -> xr.DataArray:
-    return fundamental_facts.sel(field="us-gaap:CashAndCashEquivalentsAtCarryingValue")
+    return _concept(fundamental_facts, "cash")
 
 
 def build_short_term_investments(fundamental_facts: xr.DataArray) -> xr.DataArray:
@@ -586,50 +1648,23 @@ def build_short_term_investments(fundamental_facts: xr.DataArray) -> xr.DataArra
 
 
 def build_cash_and_cash_equivalents_full(fundamental_facts: xr.DataArray) -> xr.DataArray:
-    cash = build_cash_and_cash_equivalents(fundamental_facts)
-    short_term_investments = build_short_term_investments(fundamental_facts)
-    available_for_sale_securities_current = fundamental_facts.sel(
-        field="us-gaap:AvailableForSaleSecuritiesCurrent"
-    )
-    marketable_securities_current = fundamental_facts.sel(
-        field="us-gaap:MarketableSecuritiesCurrent"
-    )
-
-    return _filled_sum(
-        cash,
-        short_term_investments,
-        available_for_sale_securities_current,
-        marketable_securities_current,
-    )
+    return _concept(fundamental_facts, "cash_full").fillna(0)
 
 
 def build_net_income(fundamental_facts: xr.DataArray) -> xr.DataArray:
-    return fundamental_facts.sel(field="us-gaap:NetIncomeLoss")
+    return _concept(fundamental_facts, "net_income")
 
 
 def build_eps(fundamental_facts: xr.DataArray) -> xr.DataArray:
-    eps_diluted = fundamental_facts.sel(field="us-gaap:EarningsPerShareDiluted")
-    eps_simple = fundamental_facts.sel(field="us-gaap:EarningsPerShare")
-
-    return _first_valid(eps_diluted, eps_simple)
+    return _concept(fundamental_facts, "eps")
 
 
 def build_liabilities(fundamental_facts: xr.DataArray) -> xr.DataArray:
-    liabilities = fundamental_facts.sel(field="us-gaap:Liabilities")
-    total = fundamental_facts.sel(field="us-gaap:LiabilitiesAndStockholdersEquity")
-    equity = build_equity(fundamental_facts)
-
-    return _first_valid(liabilities, total - equity)
+    return _concept(fundamental_facts, "liabilities")
 
 
 def build_income_before_taxes(fundamental_facts: xr.DataArray) -> xr.DataArray:
-    income_tax = fundamental_facts.sel(field="us-gaap:IncomeTaxExpenseBenefit")
-    income_before_taxes = fundamental_facts.sel(
-        field="us-gaap:IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
-    )
-    net_income = build_net_income(fundamental_facts)
-
-    return _first_valid(income_before_taxes, net_income + income_tax)
+    return _concept(fundamental_facts, "income_before_taxes")
 
 
 def build_interest_net(fundamental_facts: xr.DataArray) -> xr.DataArray:
@@ -639,7 +1674,17 @@ def build_interest_net(fundamental_facts: xr.DataArray) -> xr.DataArray:
     return operating_income - income_before_taxes
 
 
+def _largest(*candidates: xr.DataArray) -> xr.DataArray:
+    result = candidates[0]
+    for candidate in candidates[1:]:
+        result = candidate.where(np.isnan(result) | (candidate > result), result)
+    return result
+
+
 def build_depreciation_and_amortization(fundamental_facts: xr.DataArray) -> xr.DataArray:
+    """DepreciationAmortizationAndAccretionNet, except where it is negative and another total
+    positive; else the largest of the totals; else the largest of the depreciation sums with the
+    amortization of the intangible assets; else the last depreciation with that amortization."""
     depreciation_amortization_and_accretion_net = fundamental_facts.sel(
         field="us-gaap:DepreciationAmortizationAndAccretionNet"
     )
@@ -658,14 +1703,28 @@ def build_depreciation_and_amortization(fundamental_facts: xr.DataArray) -> xr.D
     restored_value = (depreciation_for_restore_global + amortization_of_intangible_assets).where(
         depreciation_for_restore_global > 0, np.nan
     )
+    wrong_sign = (depreciation_amortization_and_accretion_net < 0) & (
+        (depreciation_and_amortization > 0) | (depreciation_depletion_and_amortization > 0)
+    )
 
     return _first_valid(
-        depreciation_amortization_and_accretion_net,
-        depreciation_and_amortization,
-        depreciation_depletion_and_amortization,
-        depreciation,
+        depreciation_amortization_and_accretion_net.where(~wrong_sign),
+        _largest(
+            depreciation_and_amortization,
+            depreciation_depletion_and_amortization,
+            fundamental_facts.sel(field=_OTHER_DEPRECIATION),
+        ),
+        _largest(
+            depreciation + amortization_of_intangible_assets.fillna(0),
+            fundamental_facts.sel(field=_DEPRECIATION_NONPRODUCTION)
+            + amortization_of_intangible_assets.fillna(0),
+        ),
         restored_value,
     )
+
+
+def _gross_interest_expense(fundamental_facts: xr.DataArray) -> xr.DataArray:
+    return _concept(fundamental_facts, "gross_interest").fillna(0)
 
 
 def build_ebitda_use_income_before_taxes(fundamental_facts: xr.DataArray) -> xr.DataArray:
@@ -673,33 +1732,20 @@ def build_ebitda_use_income_before_taxes(fundamental_facts: xr.DataArray) -> xr.
     depreciation_and_amortization = (
         build_depreciation_and_amortization(fundamental_facts).ffill("time").fillna(0)
     )
-    interest_income_expense_net = build_interest_income_expense_net(fundamental_facts).fillna(0)
-    interest_expense = build_interest_expense(fundamental_facts).fillna(0)
 
-    interest = interest_income_expense_net.where(
-        interest_income_expense_net != 0, interest_expense.variable
+    return (
+        income_before_taxes
+        + depreciation_and_amortization
+        + _gross_interest_expense(fundamental_facts)
     )
-
-    return income_before_taxes + depreciation_and_amortization - interest
 
 
 def build_ebitda_use_operating_income(fundamental_facts: xr.DataArray) -> xr.DataArray:
-    interest_expense = build_interest_expense(fundamental_facts)
-    merged_interest_expense = (
-        interest_expense.where(interest_expense != 0)
-        .fillna(build_income_interest(fundamental_facts))
-        .fillna(0)
-    )
-
-    return (
-        _filled_sum(
-            build_operating_income(fundamental_facts),
-            build_depreciation_and_amortization(fundamental_facts).ffill("time"),
-            build_nonoperating_income_expense(fundamental_facts),
-            build_losses_on_extinguishment_of_debt(fundamental_facts),
-        )
-        + merged_interest_expense
-    )
+    return _filled_sum(
+        build_operating_income(fundamental_facts),
+        build_depreciation_and_amortization(fundamental_facts).ffill("time"),
+        _concept(fundamental_facts, "non_operating"),
+    ) + _gross_interest_expense(fundamental_facts)
 
 
 def build_ebitda_simple(fundamental_facts: xr.DataArray) -> xr.DataArray:
@@ -851,207 +1897,130 @@ def get_annual_indicator_names() -> list[str]:
     annual_indicator_names: list[str] = []
 
     for indicator_name, indicator_data in GLOBAL_INDICATORS.items():
-        facts = indicator_data["facts"]
+        facts = _indicator_tags(indicator_data)
         if all(fact in GLOBAL_ANNUAL_US_GAAPS for fact in facts):
             annual_indicator_names.append(indicator_name)
 
     return annual_indicator_names
 
 
+_AMORTIZATION = FACT_GROUPS["depreciation_and_amortization"]
+_DEBT = FACT_GROUPS["debt"]
+_SHARES = FACT_GROUPS["shares"]
+
 GLOBAL_INDICATORS: dict[str, IndicatorSpec] = {
-    "total_revenue": {"facts": ["us-gaap:Revenues"], "build": build_revenues},
-    "liabilities": {
-        "facts": FACT_GROUPS["equity"]
-        + ["us-gaap:Liabilities", "us-gaap:LiabilitiesAndStockholdersEquity"],
-        "build": build_liabilities,
-    },
+    "total_revenue": {"facts": [], "concepts": ["revenue"], "build": build_revenues},
+    "liabilities": {"facts": [], "concepts": ["liabilities"], "build": build_liabilities},
     "assets": {"facts": ["us-gaap:Assets"], "build": build_assets},
-    "equity": {"facts": FACT_GROUPS["equity"], "build": build_equity},
-    "net_income": {"facts": ["us-gaap:NetIncomeLoss"], "build": build_net_income},
+    "equity": {"facts": [], "concepts": ["equity"], "build": build_equity},
+    "net_income": {"facts": [], "concepts": ["net_income"], "build": build_net_income},
     "short_term_investments": {
-        "facts": [
-            "us-gaap:ShortTermInvestments",
-        ],
+        "facts": ["us-gaap:ShortTermInvestments"],
         "build": build_short_term_investments,
     },
     "cash_and_cash_equivalents": {
-        "facts": [
-            "us-gaap:CashAndCashEquivalentsAtCarryingValue",
-        ],
+        "facts": [],
+        "concepts": ["cash"],
         "build": build_cash_and_cash_equivalents,
     },
     "cash_and_cash_equivalents_full": {
-        "facts": FACT_GROUPS["cash_equivalents"],
+        "facts": [],
+        "concepts": ["cash_full"],
         "build": build_cash_and_cash_equivalents_full,
     },
-    "operating_income": {"facts": ["us-gaap:OperatingIncomeLoss"], "build": build_operating_income},
-    "income_before_taxes": {"facts": FACT_GROUPS["income"], "build": build_income_before_taxes},
+    "operating_income": {"facts": [_OPERATING_INCOME], "build": build_operating_income},
+    "income_before_taxes": {
+        "facts": [],
+        "concepts": ["income_before_taxes"],
+        "build": build_income_before_taxes,
+    },
     "income_before_income_taxes": {
-        "facts": [
-            "us-gaap:IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest"
-        ],
+        "facts": [],
+        "concepts": ["income_before_income_taxes"],
         "build": build_income_before_income_taxes,
     },
     "depreciation_and_amortization": {
-        "facts": FACT_GROUPS["depreciation_and_amortization"],
+        "facts": _AMORTIZATION,
         "build": build_depreciation_and_amortization,
     },
     "interest_net": {
-        "facts": FACT_GROUPS["income"] + ["us-gaap:OperatingIncomeLoss"],
+        "facts": [_OPERATING_INCOME],
+        "concepts": ["income_before_taxes"],
         "build": build_interest_net,
     },
-    "income_interest": {
-        "facts": [
-            "us-gaap:InvestmentIncomeInterest",
-        ],
-        "build": build_income_interest,
-    },
+    "income_interest": {"facts": [_INTEREST_INCOME], "build": build_income_interest},
     "interest_expense": {
-        "facts": [
-            "us-gaap:InterestExpense",
-        ],
+        "facts": [],
+        "concepts": ["interest_expense"],
         "build": build_interest_expense,
     },
     "interest_expense_debt": {
-        "facts": [
-            "us-gaap:InterestExpenseDebt",
-        ],
+        "facts": [_INTEREST_EXPENSE_DEBT],
         "build": build_interest_expense_debt,
     },
     "interest_expense_capital_lease": {
-        "facts": [
-            "us-gaap:InterestExpenseLesseeAssetsUnderCapitalLease",
-        ],
+        "facts": ["us-gaap:InterestExpenseLesseeAssetsUnderCapitalLease"],
         "build": build_interest_expense_capital_lease,
     },
     "interest_income_expense_net": {
-        "facts": [
-            "us-gaap:InterestIncomeExpenseNet",
-        ],
+        "facts": [],
+        "concepts": ["net_interest"],
         "build": build_interest_income_expense_net,
     },
     "losses_on_extinguishment_of_debt": {
-        "facts": [
-            "us-gaap:GainsLossesOnExtinguishmentOfDebt",
-        ],
+        "facts": [_EXTINGUISHMENT],
         "build": build_losses_on_extinguishment_of_debt,
     },
     "nonoperating_income_expense": {
-        "facts": [
-            "us-gaap:NonoperatingIncomeExpense",
-        ],
+        "facts": [_NONOPERATING],
         "build": build_nonoperating_income_expense,
     },
     "other_nonoperating_income_expense": {
-        "facts": [
-            "us-gaap:OtherNonoperatingIncomeExpense",
-        ],
+        "facts": ["us-gaap:OtherNonoperatingIncomeExpense"],
         "build": build_other_nonoperating_income_expense,
     },
-    "debt": {
-        "facts": FACT_GROUPS["debt"],
-        "build": build_debt,
-    },
-    "net_debt": {
-        "facts": FACT_GROUPS["debt"] + FACT_GROUPS["cash_equivalents"],
-        "build": build_net_debt,
-    },
-    "eps": {
-        "facts": ["us-gaap:EarningsPerShareDiluted", "us-gaap:EarningsPerShare"],
-        "build": build_eps,
-    },
-    "shares": {
-        "facts": FACT_GROUPS["shares"],
-        "build": build_shares,
-    },
-    "market_capitalization": {
-        "facts": FACT_GROUPS["shares"],
-        "build": build_market_capitalization,
-    },
+    "debt": {"facts": _DEBT, "build": build_debt},
+    "net_debt": {"facts": _DEBT, "concepts": ["cash_full"], "build": build_net_debt},
+    "eps": {"facts": [], "concepts": ["eps"], "build": build_eps},
+    "shares": {"facts": _SHARES, "build": build_shares},
+    "market_capitalization": {"facts": _SHARES, "build": build_market_capitalization},
     "ebitda_use_income_before_taxes": {
-        "facts": FACT_GROUPS["income"] + FACT_GROUPS["interest"] + FACT_GROUPS["ebitda"],
+        "facts": [_OPERATING_INCOME, *_AMORTIZATION],
+        "concepts": ["income_before_taxes", "gross_interest"],
         "build": build_ebitda_use_income_before_taxes,
     },
     "ebitda_use_operating_income": {
-        "facts": FACT_GROUPS["ebitda"]
-        + [
-            "us-gaap:NonoperatingIncomeExpense",
-            "us-gaap:GainsLossesOnExtinguishmentOfDebt",
-            "us-gaap:InvestmentIncomeInterest",
-        ]
-        + FACT_GROUPS["interest"],
+        "facts": [_OPERATING_INCOME, *_AMORTIZATION],
+        "concepts": ["non_operating", "gross_interest"],
         "build": build_ebitda_use_operating_income,
     },
     "ebitda_simple": {
-        "facts": FACT_GROUPS["depreciation_and_amortization"]
-        + [
-            "us-gaap:OperatingIncomeLoss",
-        ],
+        "facts": [*_AMORTIZATION, _OPERATING_INCOME],
         "build": build_ebitda_simple,
     },
-    "ev": {
-        "facts": FACT_GROUPS["shares"] + FACT_GROUPS["debt"] + FACT_GROUPS["cash_equivalents"],
-        "build": build_ev,
-    },
+    "ev": {"facts": _SHARES + _DEBT, "concepts": ["cash_full"], "build": build_ev},
     "ev_divide_by_ebitda": {
-        "facts": FACT_GROUPS["ebitda"]
-        + FACT_GROUPS["shares"]
-        + FACT_GROUPS["debt"]
-        + FACT_GROUPS["cash_equivalents"],
+        "facts": FACT_GROUPS["ebitda"] + _SHARES + _DEBT,
+        "concepts": ["cash_full"],
         "build": build_ev_divide_by_ebitda,
     },
     "liabilities_divide_by_ebitda": {
-        "facts": FACT_GROUPS["ebitda"]
-        + [
-            "us-gaap:Liabilities",
-            "us-gaap:StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
-            "us-gaap:StockholdersEquity",
-            "us-gaap:LiabilitiesAndStockholdersEquity",
-        ]
-        + FACT_GROUPS["cash_equivalents"],
+        "facts": [*FACT_GROUPS["ebitda"], *_FORMER_FACTS["cash_full"]],
+        "concepts": ["liabilities"],
         "build": build_liabilities_divide_by_ebitda,
     },
     "net_debt_divide_by_ebitda": {
-        "facts": FACT_GROUPS["ebitda"] + FACT_GROUPS["debt"] + FACT_GROUPS["cash_equivalents"],
+        "facts": FACT_GROUPS["ebitda"] + _DEBT,
+        "concepts": ["cash_full"],
         "build": build_net_debt_divide_by_ebitda,
     },
-    "p_divide_by_e": {
-        "facts": [
-            "us-gaap:NetIncomeLoss",
-            "dei:EntityCommonStockSharesOutstanding",
-        ],
-        "build": build_p_divide_by_e,
-    },
-    "p_divide_by_bv": {
-        "facts": [
-            "dei:EntityCommonStockSharesOutstanding",
-            "us-gaap:StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
-            "us-gaap:StockholdersEquity",
-        ],
-        "build": build_p_divide_by_bv,
-    },
-    "p_divide_by_s": {
-        "facts": [
-            "dei:EntityCommonStockSharesOutstanding",
-            "us-gaap:Revenues",
-        ],
-        "build": build_p_divide_by_s,
-    },
+    "p_divide_by_e": {"facts": _SHARES, "concepts": ["net_income"], "build": build_p_divide_by_e},
+    "p_divide_by_bv": {"facts": _SHARES, "concepts": ["equity"], "build": build_p_divide_by_bv},
+    "p_divide_by_s": {"facts": _SHARES, "concepts": ["revenue"], "build": build_p_divide_by_s},
     "ev_divide_by_s": {
-        "facts": FACT_GROUPS["debt"]
-        + FACT_GROUPS["cash_equivalents"]
-        + [
-            "dei:EntityCommonStockSharesOutstanding",
-            "us-gaap:Revenues",
-        ],
+        "facts": _DEBT + _SHARES,
+        "concepts": ["cash_full", "revenue"],
         "build": build_ev_divide_by_s,
     },
-    "roe": {
-        "facts": [
-            "us-gaap:NetIncomeLoss",
-            "us-gaap:StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
-            "us-gaap:StockholdersEquity",
-        ],
-        "build": build_roe,
-    },
+    "roe": {"facts": [], "concepts": ["net_income", "equity"], "build": build_roe},
 }

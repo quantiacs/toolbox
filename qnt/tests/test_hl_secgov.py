@@ -323,8 +323,8 @@ def test_fundamental_indicators_are_derived_from_facts() -> None:
         index = int(np.searchsorted(times, np.datetime64(day)))
         return float(result.sel(field=field, asset="NYS:AAA").values[index])
 
-    # reports older than the first market day all land on that day and the oldest one wins (540 expected)
-    assert at("total_revenue", "2020-10-01") == pytest.approx(470.0)
+    # of the reports older than the first market day the latest one is taken
+    assert at("total_revenue", "2020-10-01") == pytest.approx(540.0)
     assert at("total_revenue", "2021-02-12") == pytest.approx(620.0)
     assert at("net_income", "2021-02-12") == pytest.approx(62.0)
     assert at("assets", "2020-10-01") == 1050.0
@@ -377,9 +377,14 @@ def test_computed_facts_validate_period_and_map_series_to_dates() -> None:
     computed = qnfund.get_computed_facts(
         stocks_market(), ["assets", "total_revenue"], time_period="qf"
     )
-    assert sorted(computed.coords["field"].values) == ["us-gaap:Assets", "us-gaap:Revenues"]
-    quarters = computed.sel(field="us-gaap:Revenues", asset="NYS:AAA").to_pandas()
-    assert quarters.dropna().tolist() == [100.0, 160.0, 180.0]
+    assert sorted(computed.coords["field"].values) == [
+        "concept:revenue",
+        "us-gaap:Assets",
+        "us-gaap:Revenues",
+    ]
+    quarters = computed.sel(field="concept:revenue", asset="NYS:AAA").to_pandas()
+    # the first time of the axis has the last quarter known before it (150), not the first (100)
+    assert quarters.dropna().tolist() == [150.0, 160.0, 180.0]
 
 
 FIRST_DAY = float(np.datetime64(business_days(1)[0], "D").astype(np.int64))
@@ -387,8 +392,9 @@ FIRST_DAY = float(np.datetime64(business_days(1)[0], "D").astype(np.int64))
 
 def facts_cube(overrides: dict[str, list[float]]) -> xr.DataArray:
     names = sorted(
-        {fact for spec in qnfund.GLOBAL_INDICATORS.values() for fact in spec["facts"]}
+        {fact for spec in qnfund.GLOBAL_INDICATORS.values() for fact in qnfund._indicator_tags(spec)}
         | {"close", "split_cumprod", qnfund.SHARES_PERIOD_FIELD}
+        | set(qnfund._GAP_FIELDS.values())
     )
     values = np.full((3, len(names), 1), np.nan)
     for name, series in overrides.items():
@@ -423,7 +429,6 @@ def test_composite_builders_prefer_primary_facts() -> None:
             "us-gaap:LongTermDebtAndCapitalLeaseObligationsCurrent": [20.0, nan, 20.0],
             "us-gaap:LongTermDebtAndCapitalLeaseObligations": [30.0, nan, 30.0],
             "us-gaap:ShortTermBorrowings": [4.0, 4.0, 4.0],
-            "us-gaap:OperatingLeaseLiabilityCurrent": [7.0, 7.0, 7.0],
             "us-gaap:OperatingIncomeLoss": [100.0, 100.0, 100.0],
             "us-gaap:Depreciation": [8.0, nan, 8.0],
             "us-gaap:AmortizationOfIntangibleAssets": [2.0, 2.0, 2.0],
@@ -437,15 +442,15 @@ def test_composite_builders_prefer_primary_facts() -> None:
     assert row(qnfund.build_eps(facts)) == [1.0, 1.0, 2.0]
     assert row(qnfund.build_liabilities(facts)) == [600.0, 500.0, 300.0]
     assert row(qnfund.build_cash_and_cash_equivalents_full(facts)) == [15.0, 10.0, 15.0]
-    assert row(qnfund.build_debt(facts)) == [54.0, 11.0, 54.0]
-    assert row(qnfund.build_net_debt(facts)) == [39.0, 1.0, 39.0]
+    assert row(qnfund.build_debt(facts)) == [54.0, 4.0, 54.0]
+    assert row(qnfund.build_net_debt(facts)) == [39.0, -6.0, 39.0]
     assert row(qnfund.build_market_capitalization(facts)) == [30.0, 30.0, 30.0]
-    assert row(qnfund.build_ev(facts)) == [69.0, 31.0, 69.0]
-    assert row(qnfund.build_depreciation_and_amortization(facts)) == [8.0, 10.0, 8.0]
-    assert row(qnfund.build_ebitda_simple(facts)) == [108.0, 110.0, 108.0]
+    assert row(qnfund.build_ev(facts)) == [69.0, 24.0, 69.0]
+    assert row(qnfund.build_depreciation_and_amortization(facts)) == [10.0, 10.0, 10.0]
+    assert row(qnfund.build_ebitda_simple(facts)) == [110.0, 110.0, 110.0]
     assert row(qnfund.build_p_divide_by_bv(facts)) == pytest.approx([30 / 400, 30 / 500, 30 / 500])
     assert row(qnfund.build_ev_divide_by_ebitda(facts)) == pytest.approx(
-        [69 / 108, 31 / 110, 69 / 108]
+        [69 / 110, 24 / 110, 69 / 110]
     )
 
 
