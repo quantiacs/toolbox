@@ -1,7 +1,9 @@
 from qnt.data.common import *
 import datetime as dt
+import functools
 import itertools
 import math
+import operator
 from collections import deque
 from collections.abc import Callable, Collection, Generator, Iterable, Sequence
 from dataclasses import dataclass
@@ -38,6 +40,7 @@ CustomLtmStrategy: TypeAlias = Callable[[str, Iterable[SecFact]], SeriesDict]
 _TransitionPeriod: TypeAlias = tuple[dt.datetime, dt.datetime, float]
 
 
+@functools.lru_cache(maxsize=1 << 16)
 def _parse_day(text: str) -> dt.datetime:
     """ISO date (also with time); falls back to the old strptime form, which allows "2020-2-5"."""
     try:
@@ -57,8 +60,10 @@ def _period(fact: SecFact) -> str | list[str]:
 
 
 def _period_key(fact: SecFact) -> list[str]:
-    period = _period(fact)
-    return period if isinstance(period, list) else [period]
+    period = fact["period"]
+    if isinstance(period, list):
+        return period
+    return [_period(fact)]
 
 
 _DEFAULT_START_DATE_OFFSET = dt.timedelta(days=365 * 2)
@@ -168,18 +173,23 @@ def _significant_digits(value: float | None) -> int:
 def _most_precise_per_period(facts: list[SecFact]) -> list[SecFact]:
     """A report may give one period twice, exact and rounded: the most significant digits win,
     the last fact on a tie."""
+    keys = [_period_key(fact) for fact in facts]
     kept: list[SecFact] = []
-    for fact in sorted(facts, key=_period_key):
+    kept_key: list[str] | None = None
+    for position in sorted(range(len(facts)), key=keys.__getitem__):
+        fact = facts[position]
+        key = keys[position]
         if (
             kept
+            and key == kept_key
             and fact.get("segment") is None
             and kept[-1].get("segment") is None
-            and _period_key(fact) == _period_key(kept[-1])
         ):
             if _significant_digits(fact["value"]) >= _significant_digits(kept[-1]["value"]):
                 kept[-1] = fact
         else:
             kept.append(fact)
+            kept_key = key
     return kept
 
 
@@ -195,15 +205,19 @@ def _is_near(moment: dt.datetime, target: dt.datetime) -> bool:
     return abs(moment - target) <= _SAME_END_TOLERANCE
 
 
+_SEGMENT_OF = operator.methodcaller("get", "segment")
+
+
 def _without_segment(facts: Iterable[SecFact]) -> list[SecFact]:
-    return [f for f in facts if "segment" not in f or f["segment"] is None]
+    return [f for f in itertools.filterfalse(_SEGMENT_OF, facts) if f.get("segment") is None]
 
 
 def _year_to_date_facts(facts: Iterable[SecFact]) -> list[SecFact]:
     usable = [
         fact
-        for fact in _without_segment(facts)
-        if fact["value"] is not None
+        for fact in facts
+        if fact.get("segment") is None
+        and fact["value"] is not None
         and fact["period_length"] is not None
         and isinstance(fact["period"], list)
         and fact["report_type"] in _YEAR_TO_DATE_REPORT_TYPES
@@ -211,13 +225,15 @@ def _year_to_date_facts(facts: Iterable[SecFact]) -> list[SecFact]:
     return sorted(usable, key=_report_key)
 
 
-def _transition_period(report: list[SecFact], end: dt.datetime) -> _TransitionPeriod | None:
+def _transition_period(
+    report: list[SecFact], ends: list[dt.datetime], end: dt.datetime
+) -> _TransitionPeriod | None:
     """(start, end, value) of the longest period shorter than a year that ends at the end of a
     transition report (a change of the fiscal year); None without one."""
     periods = [
         fact
-        for fact in report
-        if _period_end(fact) == end and _within(_length(fact), _YEAR_TO_DATE_DAYS)
+        for fact, moment in zip(report, ends, strict=True)
+        if moment == end and _within(_length(fact), _YEAR_TO_DATE_DAYS)
     ]
     if not periods:
         return None
@@ -227,6 +243,7 @@ def _transition_period(report: list[SecFact], end: dt.datetime) -> _TransitionPe
 
 def _transition_years(
     report: list[SecFact],
+    ends: list[dt.datetime],
     transitions: list[_TransitionPeriod],
     years: list[tuple[dt.datetime, float]],
 ) -> list[tuple[dt.datetime, float]]:
@@ -239,8 +256,8 @@ def _transition_years(
             continue
         before = [
             fact
-            for fact in report
-            if _is_near(_period_end(fact), start - _ONE_DAY)
+            for fact, moment in zip(report, ends, strict=True)
+            if _is_near(moment, start - _ONE_DAY)
             and _within(_length(fact) + (end - start).days, _YEAR_DAYS)
         ]
         if before:
@@ -258,7 +275,9 @@ def _report_key(fact: SecFact) -> PeriodKey:
 
 def _ltm_of_quarter_report(
     report: list[SecFact],
+    ends: list[dt.datetime],
     earlier: list[SecFact],
+    earlier_ends: list[dt.datetime],
     end: dt.datetime,
     years: list[tuple[dt.datetime, float]],
 ) -> float | None:
@@ -266,28 +285,33 @@ def _ltm_of_quarter_report(
     less the same period a year before; None without a part."""
     year_to_date = [
         fact
-        for fact in report
-        if _period_end(fact) == end and _within(_length(fact), _YEAR_TO_DATE_DAYS)
+        for fact, moment in zip(report, ends, strict=True)
+        if moment == end and _within(_length(fact), _YEAR_TO_DATE_DAYS)
     ]
     if not year_to_date:
         return None
     current = max(year_to_date, key=_length)
     year_end = _parse_day(_period_key(current)[0]) - dt.timedelta(days=1)
+    a_year_ago = end - _YEAR_AGO
+    length = _length(current)
 
-    def a_year_before(facts: list[SecFact]) -> list[SecFact]:
-        return [
-            fact
-            for fact in facts
-            if _is_near(_period_end(fact), end - _YEAR_AGO)
-            and abs(_length(fact) - _length(current)) <= _SAME_LENGTH_DAYS
-        ]
+    def last_a_year_before(facts: list[SecFact], moments: list[dt.datetime]) -> SecFact | None:
+        for position in range(len(facts) - 1, -1, -1):
+            if (
+                _is_near(moments[position], a_year_ago)
+                and abs(_length(facts[position]) - length) <= _SAME_LENGTH_DAYS
+            ):
+                return facts[position]
+        return None
 
     # the comparative column of the report; without it, the value as an earlier report gave it
-    prior = a_year_before(report) or a_year_before(earlier)
+    prior = last_a_year_before(report, ends)
+    if prior is None:
+        prior = last_a_year_before(earlier, earlier_ends)
     year = [value for year_day, value in years if _is_near(year_day, year_end)]
-    if not prior or not year:
+    if prior is None or not year:
         return None
-    return year[-1] + _value(current) - _value(prior[-1])
+    return year[-1] + _value(current) - _value(prior)
 
 
 def _length(fact: SecFact) -> float:
@@ -416,6 +440,7 @@ class IndicatorUtils:
     ) -> list[SecFact]:
         matching_facts = [fact for fact in all_facts if fact["fact_name"] in facts_names]
         valid_facts: list[SecFact] = []
+        days: dict[str, dt.datetime] = {}
         for fact in matching_facts:
             period = fact.get("period")
 
@@ -424,8 +449,12 @@ class IndicatorUtils:
 
             report_date = fact["report_date"]
             period_end = period if isinstance(period, str) else period[1]
-            report_date_time = _parse_day(report_date)
-            period_end_time = _parse_day(period_end)
+            report_date_time = days.get(report_date)
+            if report_date_time is None:
+                report_date_time = days[report_date] = _parse_day(report_date)
+            period_end_time = days.get(period_end)
+            if period_end_time is None:
+                period_end_time = days[period_end] = _parse_day(period_end)
 
             if (report_date_time - period_end_time).days < count_days_for_remove_old_period:
                 valid_facts.append(fact)
@@ -504,33 +533,36 @@ class IndicatorUtils:
         points: list[Point] = []
         last_end: dt.datetime | None = None
         earlier: list[SecFact] = []
+        earlier_ends: list[dt.datetime] = []
         for (day, *_), group in itertools.groupby(_year_to_date_facts(all_facts), _report_key):
             report = _most_precise_per_period(list(group))
+            ends = [_period_end(fact) for fact in report]
             earlier.extend(report)
+            earlier_ends.extend(ends)
             years.extend(
-                (_period_end(fact), _value(fact))
-                for fact in report
+                (moment, _value(fact))
+                for fact, moment in zip(report, ends, strict=True)
                 if _within(_length(fact), _YEAR_DAYS)
             )
-            end = max(_period_end(fact) for fact in report)
+            end = max(ends)
             if last_end is not None and end < last_end:
                 continue
             last_end = end
             year_facts = [
                 fact
-                for fact in report
-                if _period_end(fact) == end and _within(_length(fact), _YEAR_DAYS)
+                for fact, moment in zip(report, ends, strict=True)
+                if moment == end and _within(_length(fact), _YEAR_DAYS)
             ]
             if year_facts and report[0]["report_type"] in _YEAR_TO_DATE_ANNUAL_REPORT_TYPES:
                 points.append([_value(year_facts[-1]), _parse_day(day)])
                 continue
-            years.extend(_transition_years(report, transitions, years))
+            years.extend(_transition_years(report, ends, transitions, years))
             # a 10-Q with a year ending at its end (the last twelve months) is taken as any 10-Q
-            value = _ltm_of_quarter_report(report, earlier, end, years)
+            value = _ltm_of_quarter_report(report, ends, earlier, earlier_ends, end, years)
             if value is not None:
                 points.append([value, _parse_day(day)])
             if report[0]["report_type"] in _TRANSITION_REPORT_TYPES:
-                transition = _transition_period(report, end)
+                transition = _transition_period(report, ends, end)
                 if transition is not None:
                     transitions.append(transition)
         filled = IndicatorUtils.build_series_fill_gaps(points) if fill_gaps else points

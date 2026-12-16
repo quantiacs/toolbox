@@ -1,6 +1,9 @@
 from qnt.data.common import *
 import bisect
 import datetime
+import functools
+import itertools
+import operator
 import warnings
 from collections.abc import Callable, Collection, Generator, Hashable, Iterable, Sequence
 from typing import List, NamedTuple, Protocol, TypedDict, Union, cast  # noqa: F401  List, Union: names of the old module
@@ -23,6 +26,7 @@ from qnt.data.secgov_indicators import (
     QuarterPoint as QuarterPoint,
     SeriesDict,
     _QF_REPORT_TYPES,
+    _SEGMENT_OF,
     _period_key,
     _without_segment,
 )
@@ -208,6 +212,8 @@ _DEBT_NOTES_FACTS = (
 )
 _DEBT_FACTS = frozenset((*_DEBT_BALANCE_FACTS, *_DEBT_NOTES_FACTS))
 _ORIGINAL_REPORT_TYPES = ("10-K", "10-Q")
+_ANNUAL_REPORT = ("10-K",)
+_QUARTERLY_REPORT = ("10-Q",)
 _SUCCESSOR_FACTS = {
     _INTEREST_EXPENSE: "us-gaap:InterestExpenseNonoperating",
     _NET_INTEREST: "us-gaap:InterestIncomeExpenseNonoperatingNet",
@@ -287,6 +293,7 @@ _BALANCE_FACTS = frozenset(GLOBAL_ANNUAL_US_GAAPS) - {
     "us-gaap:GainsLossesOnExtinguishmentOfDebt",
 }
 
+_GET_LTM_AMORTIZATION = IndicatorUtils.get_ltm_amortization
 GLOBAL_CUSTOM_LTM_US_GAAPS: dict[str, CustomLtmStrategy] = {
     "us-gaap:DepreciationAmortizationAndAccretionNet": IndicatorUtils.get_ltm_amortization,
     "us-gaap:DepreciationAndAmortization": IndicatorUtils.get_ltm_amortization,
@@ -637,42 +644,77 @@ def _instant_facts(fact_name: str, named_reports: list[SecFact]) -> list[SecFact
 def _in_usd(reports: list[SecFact]) -> list[SecFact]:
     """Without the facts in another currency, where the tag has facts in USD."""
 
-    def unit(fact: SecFact) -> str:
-        return str(fact.get("unit") or "")
-
-    if not any(unit(fact) == _USD for fact in reports):
+    units = {str(fact.get("unit") or "") for fact in reports}
+    if _USD not in units or not any(
+        unit != _USD and unit.startswith(_CURRENCY_PREFIX) for unit in units
+    ):
         return reports
     return [
         fact
         for fact in reports
-        if unit(fact) == _USD or not unit(fact).startswith(_CURRENCY_PREFIX)
+        if (unit := str(fact.get("unit") or "")) == _USD or not unit.startswith(_CURRENCY_PREFIX)
     ]
+
+
+_REPORT_ID = operator.itemgetter("report_id")
+_REPORT_DATE = operator.itemgetter("report_date")
+
+
+@functools.lru_cache(maxsize=1 << 16)
+def _calendar_day(text: str) -> datetime.date | None:
+    day = text[:10]
+    if len(day) == 10 and day[4] == "-" and day[7] == "-":
+        try:
+            return datetime.date.fromisoformat(day)
+        except ValueError:
+            return _calendar_day_by_parts(day)
+    return _calendar_day_by_parts(day)
+
+
+def _calendar_day_by_parts(day: str) -> datetime.date | None:
+    parts = day.split("-")
+    if len(parts) != 3:  # the series builder rejects such a date with its own message
+        return None
+    year, month, number = (int(part) for part in parts)
+    return datetime.date(year, month, number)
 
 
 def _without_old_comparatives(reports: list[SecFact]) -> list[SecFact]:
     """Without the facts of the reports that give the tag only for a period long past."""
-
-    def day(text: str) -> datetime.date | None:
-        parts = text[:10].split("-")
-        if len(parts) != 3:  # the series builder rejects such a date with its own message
-            return None
-        year, month, number = (int(part) for part in parts)
-        return datetime.date(year, month, number)
-
+    ends: dict[str, set[str]] = {}
+    for fact in itertools.filterfalse(_SEGMENT_OF, reports):
+        if fact.get("segment") is None:
+            period = fact["period"]
+            if period:
+                key = str(fact["report_id"])
+                end = period[-1] if isinstance(period, list) else period
+                known = ends.get(key)
+                if known is None:
+                    ends[key] = {end}
+                else:
+                    known.add(end)
     newest: dict[str, datetime.date] = {}
-    for fact in _without_segment(reports):
-        period = fact["period"]
-        end = day(period[-1] if isinstance(period, list) else period) if period else None
-        if end:
-            key = str(fact["report_id"])
-            newest[key] = max(newest.get(key, datetime.date.min), end)
+    for key, texts in ends.items():
+        days = [day for day in map(_calendar_day, texts) if day]
+        if days:
+            newest[key] = max(days)
 
-    def comparative_only(fact: SecFact) -> bool:
-        last = newest.get(str(fact["report_id"]))
-        filed = day(fact["report_date"])
-        return bool(last and filed) and (filed - last).days > _COMPARATIVE_ONLY_DAYS
-
-    return [fact for fact in reports if not comparative_only(fact)]
+    filed_reports = set(
+        zip(map(str, map(_REPORT_ID, reports)), map(_REPORT_DATE, reports), strict=True)
+    )
+    comparative_only: set[tuple[str, str]] = set()
+    for report in filed_reports:
+        last = newest.get(report[0])
+        filed = _calendar_day(report[1])
+        if last is not None and filed is not None and (filed - last).days > _COMPARATIVE_ONLY_DAYS:
+            comparative_only.add(report)
+    if not comparative_only:
+        return reports
+    return [
+        fact
+        for fact in reports
+        if (str(fact["report_id"]), fact["report_date"]) not in comparative_only
+    ]
 
 
 def _with_segment_totals(
@@ -684,21 +726,24 @@ def _with_segment_totals(
     """A report that gives the tag by the members of the axis only gets a fact without segment:
     their sum, or the largest member where it is the sum of the others (their parent).
     With distinct, equal values are one member under two names."""
+    members = [
+        fact
+        for fact in reports
+        if isinstance(segment := fact.get("segment"), list)
+        and len(segment) == 1
+        and segment[0].get("dimension") == axis
+        and fact["value"] is not None
+        and fact["report_id"] not in skip_reports
+    ]
+    if not members:
+        return reports
     total_known = {
         (str(fact["report_id"]), str(fact["period"])) for fact in _without_segment(reports)
     }
     classes: dict[tuple[str, str], list[SecFact]] = {}
-    for fact in reports:
-        segment = fact.get("segment")
+    for fact in members:
         key = (str(fact["report_id"]), str(fact["period"]))
-        if (
-            key not in total_known
-            and fact["report_id"] not in skip_reports
-            and fact["value"] is not None
-            and isinstance(segment, list)
-            and len(segment) == 1
-            and segment[0].get("dimension") == axis
-        ):
+        if key not in total_known:
             classes.setdefault(key, []).append(fact)
 
     def total(facts: list[SecFact]) -> float:
@@ -774,13 +819,16 @@ def _balance_day_facts(reports_by_name: dict[str, list[SecFact]]) -> dict[str, l
         period = fact["period"]
         if isinstance(period, str):
             balance_days[fact["report_id"]] = max(balance_days.get(fact["report_id"], ""), period)
+    if not balance_days:
+        return dict(reports_by_name)
     return {
         fact_name: (
             [
                 fact
                 for fact in facts
-                if fact["report_id"] not in balance_days
-                or _period_key(fact)[-1] == balance_days[fact["report_id"]]
+                if (day := balance_days.get(fact["report_id"])) is None
+                or (period if isinstance(period := fact["period"], str) else _period_key(fact)[-1])
+                == day
             ]
             if fact_name in _BALANCE_FACTS
             else facts
@@ -838,6 +886,40 @@ def _filed_days(facts: Iterable[SecFact], report_types: Collection[str]) -> set[
     return {fact["report_date"][:10] for fact in facts if fact["report_type"] in report_types}
 
 
+class _ReportDays:
+
+    def __init__(self, reports_by_name: dict[str, list[SecFact]]) -> None:
+        self._reports: dict[str, list[SecFact]] = reports_by_name
+        self._plain: dict[str, list[SecFact]] = {}
+        self._days: dict[tuple[str, tuple[str, ...] | None], set[str]] = {}
+        self._joined: dict[tuple[Hashable, tuple[str, ...]], set[str]] = {}
+
+    def filed(self, tag: str, report_types: tuple[str, ...] | None = None) -> set[str]:
+        key = (tag, report_types)
+        days = self._days.get(key)
+        if days is None:
+            facts = self._plain.get(tag)
+            if facts is None:
+                facts = self._plain[tag] = _without_segment(self._reports.get(tag, []))
+            days = self._days[key] = (
+                {fact["report_date"][:10] for fact in facts}
+                if report_types is None
+                else _filed_days(facts, report_types)
+            )
+        return days
+
+    def filed_any(
+        self, tags: tuple[str, ...] | frozenset[str], report_types: tuple[str, ...]
+    ) -> set[str]:
+        key = (tags, report_types)
+        days = self._joined.get(key)
+        if days is None:
+            days = self._joined[key] = set().union(
+                *(self.filed(tag, report_types) for tag in tags)
+            )
+        return days
+
+
 def _segment_balance_days(
     fact_name: str,
     reports_by_name: dict[str, list[SecFact]],
@@ -861,6 +943,7 @@ def _sibling_zero_days(
     series: SeriesDict,
     reports_by_name: dict[str, list[SecFact]],
     all_by_name: dict[str, list[SecFact]],
+    report_days: _ReportDays,
 ) -> set[str]:
     """Days of the reports where a sibling of the fact has a fact without segment and the fact
     has none; for the income before taxes only after the first value of its series."""
@@ -876,33 +959,19 @@ def _sibling_zero_days(
         first = min(reported)
     else:
         first = ""
-    own_days = {
-        fact["report_date"][:10] for fact in _without_segment(reports_by_name.get(fact_name, []))
-    } | _segment_balance_days(fact_name, reports_by_name, all_by_name)
-    sibling_days = _filed_days(
-        _without_segment(
-            fact for sibling in siblings for fact in reports_by_name.get(sibling, [])
-        ),
-        _SIBLING_REPORT_TYPES.get(fact_name, _ORIGINAL_REPORT_TYPES),
+    own_days = report_days.filed(fact_name) | _segment_balance_days(
+        fact_name, reports_by_name, all_by_name
+    )
+    sibling_days = report_days.filed_any(
+        siblings, _SIBLING_REPORT_TYPES.get(fact_name, _ORIGINAL_REPORT_TYPES)
     )
     zero_days = {day for day in sibling_days - own_days if day not in series and day > first}
     if fact_name not in _DEBT_FACTS:
         return zero_days
     # a debt tag given in the 10-K alone stays through the 10-Q that give no debt tag at all
-    quarterly = _filed_days(_without_segment(reports_by_name.get(fact_name, [])), ("10-Q",))
-    first_quarterly = min(quarterly, default=None)
-    debt_days = _filed_days(
-        _without_segment(
-            fact for name in _DEBT_FACTS for fact in reports_by_name.get(name, [])
-        ),
-        ("10-Q",),
-    )
-    annual_days = _filed_days(
-        _without_segment(
-            fact for sibling in siblings for fact in reports_by_name.get(sibling, [])
-        ),
-        ("10-K",),
-    )
+    first_quarterly = min(report_days.filed(fact_name, _QUARTERLY_REPORT), default=None)
+    debt_days = report_days.filed_any(_DEBT_FACTS, _QUARTERLY_REPORT)
+    annual_days = report_days.filed_any(siblings, _ANNUAL_REPORT)
     return {
         day
         for day in zero_days
@@ -917,22 +986,18 @@ def _candidate_stale_days(
     series: SeriesDict,
     named_reports: list[SecFact],
     reports_by_name: dict[str, list[SecFact]],
+    report_days: _ReportDays,
 ) -> set[str]:
     """Days after the first point of the series of the reports where another candidate of the
     list of the fact has a fact without segment and the fact has none, nor a point of the series."""
-    others = [
-        fact
-        for other in _CANDIDATE_LISTS.get(fact_name, ())
-        if other != fact_name
-        for fact in reports_by_name.get(other, [])
-    ]
-    if not others or not series:
+    others = tuple(other for other in _CANDIDATE_LISTS.get(fact_name, ()) if other != fact_name)
+    if not series or not any(reports_by_name.get(other) for other in others):
         return set()
     first = min(series)
     own_days = _filed_days(_without_segment(named_reports), _QF_REPORT_TYPES)
     return {
         day
-        for day in _filed_days(_without_segment(others), _QF_REPORT_TYPES) - own_days
+        for day in report_days.filed_any(others, _QF_REPORT_TYPES) - own_days
         if day > first and day not in series
     }
 
@@ -953,12 +1018,17 @@ def _iter_series(
         if not asset_names:
             continue
 
-        all_by_name: dict[str, list[SecFact]] = {}
+        raw_by_name: dict[str, list[SecFact]] = {}
         for report in cik_reports[1]:
-            all_by_name.setdefault(report["fact_name"], []).append(report)
+            name = report["fact_name"]
+            named = raw_by_name.get(name)
+            if named is None:
+                raw_by_name[name] = [report]
+            else:
+                named.append(report)
         all_by_name = {
             name: _without_old_comparatives(_in_usd(reports))
-            for name, reports in all_by_name.items()
+            for name, reports in raw_by_name.items()
         }
         if _SHARES_FACT in all_by_name:
             all_by_name[_SHARES_FACT] = _with_segment_totals(
@@ -978,6 +1048,7 @@ def _iter_series(
                     all_by_name[name], _PRODUCT_AXIS, distinct=True, skip_reports=with_revenue
                 )
         reports_by_name = _balance_day_facts(all_by_name)
+        report_days = _ReportDays(reports_by_name)
 
         resets = _cash_part_resets(tag_names, reports_by_name)
         annual_reports = _annual_reports(reports_by_name.get(_ANNUAL_REPORT_FACT, []))
@@ -990,10 +1061,13 @@ def _iter_series(
         tag_gaps: dict[str, SeriesDict] = {}
         for fact_name in tag_names:
             named_reports = named_by_fact[fact_name]
+            segment_reports = cik_reports[1]
+            if GLOBAL_CUSTOM_LTM_US_GAAPS.get(fact_name) is _GET_LTM_AMORTIZATION:
+                segment_reports = raw_by_name.get(fact_name, [])
 
             def by_segments(
                 fact_name: str = fact_name,
-                reports: list[SecFact] = cik_reports[1],
+                reports: list[SecFact] = segment_reports,
                 named_reports: list[SecFact] = named_reports,
             ) -> SeriesDict:
                 return _compute_series(
@@ -1017,7 +1091,9 @@ def _iter_series(
             if end_days:
                 series = dict(sorted({**series, **dict.fromkeys(end_days, 0.0)}.items()))
                 gap_days |= end_days
-            zero_days = _sibling_zero_days(fact_name, series, reports_by_name, all_by_name)
+            zero_days = _sibling_zero_days(
+                fact_name, series, reports_by_name, all_by_name, report_days
+            )
             if zero_days:
                 series = dict(sorted({**series, **dict.fromkeys(zero_days, 0.0)}.items()))
                 if fact_name in _GAP_FIELDS:
@@ -1025,7 +1101,7 @@ def _iter_series(
             tag_series[fact_name] = series
             if fact_name in _GAP_FIELDS:
                 stale_days = _candidate_stale_days(
-                    fact_name, series, named_reports, reports_by_name
+                    fact_name, series, named_reports, reports_by_name, report_days
                 )
                 gaps = {**_gap_series(series, gap_days), **dict.fromkeys(stale_days, 1.0)}
                 tag_gaps[fact_name] = dict(sorted(gaps.items()))
@@ -1051,15 +1127,22 @@ def _iter_series(
                 yield (asset_name, field_name, series)
 
 
-def _first(item: tuple[np.datetime64, float | None]) -> np.datetime64:
-    return item[0]
-
-
 def _moment(date: str) -> np.datetime64:
     try:
         return np.datetime64(date)
     except ValueError:  # dates numpy does not parse, e.g. "2020-2-5", as pandas did before
         return pd.Timestamp(date).to_datetime64()
+
+
+def _is_calendar_day(text: object) -> bool:
+    return (
+        isinstance(text, str)
+        and len(text) == 10
+        and text[4] == "-"
+        and text[7] == "-"
+        and text.isascii()
+        and (text[:4] + text[5:7] + text[8:]).isdigit()
+    )
 
 
 def _write_series(
@@ -1074,35 +1157,59 @@ def _write_series(
         for position, label in enumerate(fundamental_data.coords["field"].values)
     }
     asset_positions = {label: positions.tolist() for label, positions in asset_targets.items()}
-    asset_idx: list[int] = []
-    time_idx: list[int] = []
-    field_idx: list[int] = []
+    row_assets: list[int] = []
+    row_fields: list[int] = []
+    row_sizes: list[int] = []
+    starts: list[int] = []
     written: list[float | None] = []
+    count = len(times)
+    moments: dict[str, np.datetime64] = {}
+    start_of: dict[str, int] = {}
+    calendar_days: set[str] = set()
     for asset_name, fact_name, points in series:
-        if points and run_ends is None:
-            raise KeyError(next(iter(points)))
+        if run_ends is None:
+            if points:
+                raise KeyError(next(iter(points)))
+            continue
+        if not moments.keys() >= points.keys():
+            for date in points:
+                if date not in moments:
+                    moments[date] = _moment(date)
+                    start_of[date] = int(np.searchsorted(times, moments[date], side="left"))
+                    if _is_calendar_day(date):
+                        calendar_days.add(date)
         # in the order of the days: of the points of one cell of the axis the latest stays
-        for moment, value in sorted(
-            ((_moment(date), value) for date, value in points.items()), key=_first
-        ):
-            start = int(np.searchsorted(times, moment, side="left"))
-            if start == len(times):
-                continue
-            for asset_position in asset_positions[asset_name]:
-                for time_position in range(start, int(run_ends[start])):
-                    asset_idx.append(asset_position)
-                    time_idx.append(time_position)
-                    field_idx.append(field_positions[fact_name])
-                    written.append(value)
+        if calendar_days.issuperset(points):
+            dates = sorted(points)
+        else:
+            dates = sorted(points, key=moments.__getitem__)
+        row = list(map(start_of.__getitem__, dates))
+        while row and row[-1] == count:
+            row.pop()
+        if not row:
+            continue
+        values = list(map(points.__getitem__, dates[: len(row)]))
+        for asset_position in asset_positions[asset_name]:
+            row_assets.append(asset_position)
+            row_fields.append(field_positions[fact_name])
+            row_sizes.append(len(row))
+            starts += row
+            written += values
 
-    positions = {
-        "asset": np.array(asset_idx, dtype=np.intp),
-        "time": np.array(time_idx, dtype=np.intp),
-        "field": np.array(field_idx, dtype=np.intp),
-    }
-    fundamental_data.values[tuple(positions[str(dim)] for dim in fundamental_data.dims)] = np.array(
-        written, dtype=np.float64
-    )
+    sizes = np.array(row_sizes, dtype=np.intp)
+    asset_idx = np.repeat(np.array(row_assets, dtype=np.intp), sizes)
+    field_idx = np.repeat(np.array(row_fields, dtype=np.intp), sizes)
+    time_idx = np.array(starts, dtype=np.intp)
+    cells = np.array(written, dtype=np.float64)
+    if run_ends is not None and len(time_idx) and bool(np.any(run_ends != np.arange(count) + 1)):
+        runs = run_ends[time_idx] - time_idx
+        first = np.repeat(np.cumsum(runs) - runs, runs)
+        time_idx = np.repeat(time_idx, runs) + (np.arange(len(first)) - first)
+        asset_idx = np.repeat(asset_idx, runs)
+        field_idx = np.repeat(field_idx, runs)
+        cells = np.repeat(cells, runs)
+    positions = {"asset": asset_idx, "time": time_idx, "field": field_idx}
+    fundamental_data.values[tuple(positions[str(dim)] for dim in fundamental_data.dims)] = cells
 
 
 def _label_all_positions(arr: xr.DataArray, name: str) -> dict[Hashable, npt.NDArray[np.intp]]:
@@ -1179,9 +1286,11 @@ class _Frame(Protocol):
 
 class _DayFrame:
     def __init__(self, series: dict[str, SeriesDict], gaps: dict[str, SeriesDict]) -> None:
-        moments = {
-            day: _moment(day) for points in (*series.values(), *gaps.values()) for day in points
-        }
+        moments: dict[str, np.datetime64] = {}
+        for points in (*series.values(), *gaps.values()):
+            for day in points:
+                if day not in moments:
+                    moments[day] = _moment(day)
         self._days: list[str] = sorted(moments, key=moments.__getitem__)
         self._positions: dict[str, int] = {day: position for position, day in enumerate(self._days)}
         self._series: dict[str, SeriesDict] = series
@@ -1475,109 +1584,117 @@ def build_equity(fundamental_facts: xr.DataArray) -> xr.DataArray:
     return _concept(fundamental_facts, "equity")
 
 
-def _nonzero_or(value: xr.DataArray, other: xr.DataArray) -> xr.DataArray:
-    return value.where(value != 0, other)
+def _nonzero_values_or(value: _Values, other: _Values) -> _Values:
+    return np.where(value != 0, value, other)
+
+
+def _not_negative(values: _Values) -> _Values:
+    return np.clip(values, 0, None)
 
 
 def build_debt(fundamental_facts: xr.DataArray) -> xr.DataArray:
     """Borrowings and finance leases, without the operating leases."""
+    template = fundamental_facts.sel(field="us-gaap:ShortTermBorrowings").drop_vars("field")
 
-    def filled(metric: str) -> xr.DataArray:
-        return fundamental_facts.sel(field=metric).drop_vars("field").fillna(0)
+    def reported(metric: str) -> _Values:
+        return np.asarray(fundamental_facts.sel(field=metric).values)
 
-    short_borrowings = filled("us-gaap:ShortTermBorrowings")
-    lines = filled("us-gaap:LinesOfCreditCurrent")
-    other_short = _nonzero_or(
-        filled("us-gaap:ShortTermBankLoansAndNotesPayable"),
-        filled("us-gaap:OtherShortTermBorrowings"),
-    )
-    # the lines of credit not above the short-term borrowings are a part of them
-    lines_apart = lines.where(~((short_borrowings >= lines) & (lines > 0)), 0.0)
-    short = _nonzero_or(short_borrowings, other_short) + lines_apart
-    paper = filled("us-gaap:CommercialPaper")
-    paper = paper.where(~((short >= paper) & (paper > 0)), 0.0)
-    mixed_current = filled("us-gaap:LongTermDebtAndCapitalLeaseObligationsCurrent")
-    mixed_noncurrent = filled("us-gaap:LongTermDebtAndCapitalLeaseObligations")
-    long_term_current = filled("us-gaap:LongTermDebtCurrent")
-    long_term_noncurrent = filled("us-gaap:LongTermDebtNoncurrent")
-    # the current long-term debt equal to the short-term borrowings is the same line
-    same_line = (
-        (short_borrowings > 0) & (long_term_current == short_borrowings) & (mixed_current == 0)
-    )
-    lease_current = _nonzero_or(
-        filled("us-gaap:FinanceLeaseLiabilityCurrent"),
-        filled("us-gaap:CapitalLeaseObligationsCurrent"),
-    )
-    lease_noncurrent = _nonzero_or(
-        filled("us-gaap:FinanceLeaseLiabilityNoncurrent"),
-        filled("us-gaap:CapitalLeaseObligationsNoncurrent"),
-    )
-    current = _nonzero_or(
-        mixed_current, long_term_current.where(~same_line, 0.0) + lease_current
-    )
-    noncurrent = _nonzero_or(mixed_noncurrent, long_term_noncurrent + lease_noncurrent)
+    def filled(metric: str) -> _Values:
+        values = reported(metric)
+        return np.where(np.isnan(values), 0.0, values)
 
-    no_current = (mixed_current == 0) & (long_term_current == 0) & (short == 0) & (paper == 0)
-    debt_current = filled("us-gaap:DebtCurrent")
-    current = current.where(~no_current | (debt_current == 0), debt_current)
-    no_noncurrent = (mixed_noncurrent == 0) & (long_term_noncurrent == 0)
-    long_term = filled("us-gaap:LongTermDebt")
-    # LongTermDebt includes its current part, which is in the current debt: the rest is noncurrent
-    current_part = _nonzero_or(long_term_current, mixed_current)
-    long_term_noncurrent_part = (long_term - current_part).clip(min=0)
-    combined = fundamental_facts.sel(
-        field="us-gaap:DebtLongtermAndShorttermCombinedAmount"
-    ).drop_vars("field")
-    # the combined debt equal to LongTermDebt with the current part: LongTermDebt is noncurrent
-    apart = (long_term != 0) & (abs(combined - long_term - current_part) <= 0.005 * long_term)
-    long_term_noncurrent_part = long_term_noncurrent_part.where(~apart, long_term)
-    noncurrent = noncurrent.where(
-        ~no_noncurrent | (long_term == 0), long_term_noncurrent_part + lease_noncurrent
-    )
-    whole_current = (
-        (debt_current != 0)
-        & (debt_current >= mixed_current)
-        & (debt_current >= long_term_current)
-        & (debt_current >= short)
-        & (debt_current >= paper)
-    )
-    current = current.where(~whole_current, debt_current)
-    no_long_term = (current == 0) & (noncurrent == 0)
-    noncurrent = noncurrent.where(~no_long_term, filled(_LONG_TERM_DEBT_AND_LEASES))
-    short = short.where(~whole_current, 0.0)
-    paper = paper.where(~whole_current, 0.0)
+    with np.errstate(all="ignore"):
+        short_borrowings = filled("us-gaap:ShortTermBorrowings")
+        lines = filled("us-gaap:LinesOfCreditCurrent")
+        other_short = _nonzero_values_or(
+            filled("us-gaap:ShortTermBankLoansAndNotesPayable"),
+            filled("us-gaap:OtherShortTermBorrowings"),
+        )
+        # the lines of credit not above the short-term borrowings are a part of them
+        lines_apart = np.where((short_borrowings >= lines) & (lines > 0), 0.0, lines)
+        short = _nonzero_values_or(short_borrowings, other_short) + lines_apart
+        paper = filled("us-gaap:CommercialPaper")
+        paper = np.where((short >= paper) & (paper > 0), 0.0, paper)
+        mixed_current = filled("us-gaap:LongTermDebtAndCapitalLeaseObligationsCurrent")
+        mixed_noncurrent = filled("us-gaap:LongTermDebtAndCapitalLeaseObligations")
+        long_term_current = filled("us-gaap:LongTermDebtCurrent")
+        long_term_noncurrent = filled("us-gaap:LongTermDebtNoncurrent")
+        # the current long-term debt equal to the short-term borrowings is the same line
+        same_line = (
+            (short_borrowings > 0) & (long_term_current == short_borrowings) & (mixed_current == 0)
+        )
+        lease_current = _nonzero_values_or(
+            filled("us-gaap:FinanceLeaseLiabilityCurrent"),
+            filled("us-gaap:CapitalLeaseObligationsCurrent"),
+        )
+        lease_noncurrent = _nonzero_values_or(
+            filled("us-gaap:FinanceLeaseLiabilityNoncurrent"),
+            filled("us-gaap:CapitalLeaseObligationsNoncurrent"),
+        )
+        current = _nonzero_values_or(
+            mixed_current, np.where(same_line, 0.0, long_term_current) + lease_current
+        )
+        noncurrent = _nonzero_values_or(mixed_noncurrent, long_term_noncurrent + lease_noncurrent)
 
-    debt = current + noncurrent + short + paper
-    lines_only = (lines != 0) & (debt == lines)
-    debt = debt.where((debt != 0) | combined.isnull(), combined)
-    # the lines alone give way to the combined debt where it is filed (not its sibling zero)
-    lines_combined = lines_only & (combined.fillna(0) != 0)
-    debt = debt.where(~lines_combined, combined)
-    debt = _nonzero_or(debt, filled(_DEBT_AND_LEASES))
-    paired = [filled(metric).clip(min=0) for metric in _DEBT_NOTES_PAIRS]
-    unsecured = filled(_UNSECURED_DEBT)
-    # the unsecured debt not above the notes payable is a part of them
-    unsecured = unsecured.where(unsecured > filled("us-gaap:NotesPayable"), 0.0)
-    notes = _filled_sum(
-        unsecured,
-        *(
-            filled(metric).clip(min=0)
-            for metric in _DEBT_NOTES_FACTS
-            if metric not in (*_DEBT_NOTES_PAIRS, _UNSECURED_DEBT, _FHLB_ADVANCES)
-        ),
-        *(_nonzero_or(first, second) for first, second in zip(paired[::2], paired[1::2])),
-    )
-    debt = _nonzero_or(debt, notes).where(~lines_only | lines_combined, notes + lines)
-    # the notes payable above the debt of the other tags are the balance line, the rest its detail
-    notes_payable = filled("us-gaap:NotesPayable")
-    debt = debt.where(notes_payable <= 1.01 * debt, notes_payable)
-    advances = filled(_FHLB_ADVANCES).clip(min=0)
-    # the debt equal to the advances with the notes and the other borrowings holds the advances
-    parts = advances + sum(
-        filled(metric).clip(min=0)
-        for metric in ("us-gaap:SeniorNotes", "us-gaap:SubordinatedDebt", "us-gaap:OtherBorrowings")
-    )
-    return debt + advances.where(abs(debt - parts) > 0.01 * debt, 0.0)
+        no_current = (mixed_current == 0) & (long_term_current == 0) & (short == 0) & (paper == 0)
+        debt_current = filled("us-gaap:DebtCurrent")
+        current = np.where(~no_current | (debt_current == 0), current, debt_current)
+        no_noncurrent = (mixed_noncurrent == 0) & (long_term_noncurrent == 0)
+        long_term = filled("us-gaap:LongTermDebt")
+        # LongTermDebt includes its current part, which is in the current debt: the rest is noncurrent
+        current_part = _nonzero_values_or(long_term_current, mixed_current)
+        long_term_noncurrent_part = _not_negative(long_term - current_part)
+        combined = reported("us-gaap:DebtLongtermAndShorttermCombinedAmount")
+        # the combined debt equal to LongTermDebt with the current part: LongTermDebt is noncurrent
+        apart = (long_term != 0) & (abs(combined - long_term - current_part) <= 0.005 * long_term)
+        long_term_noncurrent_part = np.where(apart, long_term, long_term_noncurrent_part)
+        noncurrent = np.where(
+            ~no_noncurrent | (long_term == 0),
+            noncurrent,
+            long_term_noncurrent_part + lease_noncurrent,
+        )
+        whole_current = (
+            (debt_current != 0)
+            & (debt_current >= mixed_current)
+            & (debt_current >= long_term_current)
+            & (debt_current >= short)
+            & (debt_current >= paper)
+        )
+        current = np.where(whole_current, debt_current, current)
+        no_long_term = (current == 0) & (noncurrent == 0)
+        noncurrent = np.where(no_long_term, filled(_LONG_TERM_DEBT_AND_LEASES), noncurrent)
+        short = np.where(whole_current, 0.0, short)
+        paper = np.where(whole_current, 0.0, paper)
+
+        debt = current + noncurrent + short + paper
+        lines_only = (lines != 0) & (debt == lines)
+        no_combined = np.isnan(combined)
+        debt = np.where((debt != 0) | no_combined, debt, combined)
+        # the lines alone give way to the combined debt where it is filed (not its sibling zero)
+        lines_combined = lines_only & ~no_combined & (combined != 0)
+        debt = np.where(lines_combined, combined, debt)
+        debt = _nonzero_values_or(debt, filled(_DEBT_AND_LEASES))
+        paired = [_not_negative(filled(metric)) for metric in _DEBT_NOTES_PAIRS]
+        notes_payable = filled("us-gaap:NotesPayable")
+        unsecured = filled(_UNSECURED_DEBT)
+        # the unsecured debt not above the notes payable is a part of them
+        notes = np.where(unsecured > notes_payable, unsecured, 0.0)
+        for metric in _DEBT_NOTES_FACTS:
+            if metric not in (*_DEBT_NOTES_PAIRS, _UNSECURED_DEBT, _FHLB_ADVANCES):
+                notes = notes + _not_negative(filled(metric))
+        for first, second in zip(paired[::2], paired[1::2]):
+            notes = notes + _nonzero_values_or(first, second)
+        debt = np.where(~lines_only | lines_combined, _nonzero_values_or(debt, notes), notes + lines)
+        # the notes payable above the debt of the other tags are the balance line, the rest its detail
+        debt = np.where(notes_payable <= 1.01 * debt, debt, notes_payable)
+        advances = _not_negative(filled(_FHLB_ADVANCES))
+        # the debt equal to the advances with the notes and the other borrowings holds the advances
+        parts = advances + sum(
+            _not_negative(filled(metric))
+            for metric in ("us-gaap:SeniorNotes", "us-gaap:SubordinatedDebt", "us-gaap:OtherBorrowings")
+        )
+        held_advances = np.where(abs(debt - parts) > 0.01 * debt, advances, 0.0)
+    return template.copy(data=debt) + template.copy(data=held_advances)
 
 
 def build_net_debt(fundamental_facts: xr.DataArray) -> xr.DataArray:
