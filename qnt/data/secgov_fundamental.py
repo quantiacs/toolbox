@@ -1,5 +1,6 @@
 from qnt.data.common import *
 import bisect
+import collections
 import datetime
 import functools
 import itertools
@@ -25,8 +26,12 @@ from qnt.data.secgov_indicators import (
     Point as Point,
     QuarterPoint as QuarterPoint,
     SeriesDict,
+    _FOREIGN_ANNUAL_REPORT_TYPES,
     _QF_REPORT_TYPES,
     _SEGMENT_OF,
+    _USD,
+    _currency,
+    _foreign_annual_days,
     _period_key,
     _without_segment,
 )
@@ -61,11 +66,11 @@ _SHARES_FACT = "dei:EntityCommonStockSharesOutstanding"
 _CLASS_OF_STOCK_AXIS = "us-gaap:StatementClassOfStockAxis"
 _PRODUCT_AXIS = "srt:ProductOrServiceAxis"
 _BUSINESS_SEGMENTS_AXIS = "us-gaap:StatementBusinessSegmentsAxis"
-_CURRENCY_PREFIX = "iso4217:"
-_USD = "iso4217:USD"
 # a report whose newest period of a tag ended longer ago gives the tag as a comparative only
 _COMPARATIVE_ONLY_DAYS = 550
 SHARES_PERIOD_FIELD = "dei:EntityCommonStockSharesOutstanding:period"
+# no exchange rates and no shares per ADS: no prices after a 20-F, a 40-F or a non-USD report
+FOREIGN_ANNUAL_REPORT_FIELD = "annual_report:foreign_or_not_in_usd"
 _CASH_FACT = "us-gaap:CashAndCashEquivalentsAtCarryingValue"
 _CASH_PART_FACTS = (
     "us-gaap:ShortTermInvestments",
@@ -211,9 +216,17 @@ _DEBT_NOTES_FACTS = (
     *_DEBT_NOTES_PAIRS,
 )
 _DEBT_FACTS = frozenset((*_DEBT_BALANCE_FACTS, *_DEBT_NOTES_FACTS))
-_ORIGINAL_REPORT_TYPES = ("10-K", "10-Q")
-_ANNUAL_REPORT = ("10-K",)
+_ANNUAL_REPORT = ("10-K", *_FOREIGN_ANNUAL_REPORT_TYPES)
+_ORIGINAL_REPORT_TYPES = (*_ANNUAL_REPORT, "10-Q")
 _QUARTERLY_REPORT = ("10-Q",)
+_REPLACING_REPORT_TYPES = (*_QF_REPORT_TYPES, *_FOREIGN_ANNUAL_REPORT_TYPES)
+_ANNUAL_ORIGINAL_TYPES = ("10-K", "10-KT", "20-F", "40-F")
+_PRICE_ANNUAL_REPORT_TYPES = (
+    *_ANNUAL_ORIGINAL_TYPES,  # the annual report of a year may be a 20-F/A alone
+    "10-K/A",
+    "10-KT/A",
+    *_FOREIGN_ANNUAL_REPORT_TYPES,
+)
 _SUCCESSOR_FACTS = {
     _INTEREST_EXPENSE: "us-gaap:InterestExpenseNonoperating",
     _NET_INTEREST: "us-gaap:InterestIncomeExpenseNonoperatingNet",
@@ -252,8 +265,8 @@ _GAP_FIELDS = {
 }
 _GAP_TAGS = {field: tag for tag, field in _GAP_FIELDS.items()}
 # a fact is zero on the days of the reports where a sibling has a fact without segment and it
-# has none; for the minority interest the 10-K reports alone
-_SIBLING_REPORT_TYPES = {_MINORITY_INCOME: ("10-K",)}
+# has none; for the minority interest the annual reports alone
+_SIBLING_REPORT_TYPES = {_MINORITY_INCOME: _ANNUAL_REPORT}
 _INCOME_BEFORE_TAXES_FACTS = frozenset((_INCOME_BEFORE_TAXES_MI, _INCOME_BEFORE_TAXES_EX))
 _SIBLING_FACTS: dict[str, tuple[str, ...]] = {
     _EQUITY_FULL: (_EQUITY,),
@@ -416,6 +429,7 @@ def load_indicators_for(
     for name in valid_names:
         indicators.loc[{"field": name}] = builders[name]["build"](merged_data)
     _ffill_fields_in_place(indicators, "time", valid_names)
+    _drop_foreign_prices(indicators, merged_data, builders, valid_names)
     indicators.encoding = {}  # the old code's ffill("time") of the result did not keep it
     indicators.name = "secgov_indicators"
 
@@ -460,7 +474,11 @@ def get_computed_facts(
 
     computed_names = [
         *facts_names,
-        *([SHARES_PERIOD_FIELD] if _SHARES_FACT in facts_names else []),
+        *(
+            [SHARES_PERIOD_FIELD, FOREIGN_ANNUAL_REPORT_FIELD]
+            if _SHARES_FACT in facts_names
+            else []
+        ),
         *(_CONCEPT_FIELDS[name] for name in concepts),
     ]
     tag_names = _series_tags(facts_names, concepts)
@@ -479,8 +497,9 @@ def get_computed_facts(
         asset_has_dups=len(asset_targets) != fundamental_data.sizes["asset"],
     )
 
+    loaded = list(dict.fromkeys((*_requested_facts(tag_names, time_period), *_REPORT_DAY_FACTS)))
     series = _iter_series(
-        _load_all_facts(ciks, _requested_facts(tag_names, time_period), min_date, max_date),
+        _load_all_facts(ciks, loaded, min_date, max_date),
         facts_names,
         concepts,
         cik_assets,
@@ -641,19 +660,101 @@ def _instant_facts(fact_name: str, named_reports: list[SecFact]) -> list[SecFact
     return _without_segment(IndicatorUtils.get_filtered(named_reports, [fact_name]))
 
 
-def _in_usd(reports: list[SecFact]) -> list[SecFact]:
-    """Without the facts in another currency, where the tag has facts in USD."""
+_CURRENCY_FACTS = (_ANNUAL_REPORT_FACT, _NET_INCOME, _PROFIT_LOSS)
+# the cover-page shares give the annual report days of the IFRS filers: they have no us-gaap tag
+_REPORT_DAY_FACTS = (*_CURRENCY_FACTS, _SHARES_FACT)
 
-    units = {str(fact.get("unit") or "") for fact in reports}
-    if _USD not in units or not any(
-        unit != _USD and unit.startswith(_CURRENCY_PREFIX) for unit in units
-    ):
-        return reports
-    return [
+
+def _has_currency_besides_usd(facts: list[SecFact]) -> bool:
+    measures: set[str] = set()
+    ratios: list[list[str]] = []
+    for fact in facts:
+        unit = fact.get("unit")
+        if isinstance(unit, str):
+            measures.add(unit)
+        elif unit:
+            ratios.append(unit)
+    units: list[str | list[str]] = [*measures, *ratios]
+    return any(_currency(unit) not in ("", _USD) for unit in units)
+
+
+def _dominant(counts: collections.Counter[str]) -> str:
+    return min(counts, key=lambda currency: (-counts[currency], currency))
+
+
+def _report_currencies(facts: Iterable[SecFact]) -> dict[object, str]:
+    """USD where a main line (_CURRENCY_FACTS) is in USD, else the most common currency."""
+    main: dict[object, collections.Counter[str]] = {}
+    other: dict[object, collections.Counter[str]] = {}
+    for fact in facts:
+        currency = _currency(fact.get("unit"))
+        if not currency:
+            continue
+        is_main = fact["fact_name"] in _CURRENCY_FACTS and fact.get("segment") is None
+        by_report = main if is_main else other
+        report_id = fact["report_id"]
+        counts = by_report.get(report_id)
+        if counts is None:
+            counts = by_report[report_id] = collections.Counter()
+        counts[currency] += 1
+    currencies = {report_id: _dominant(counts) for report_id, counts in other.items()}
+    for report_id, counts in main.items():
+        currencies[report_id] = _USD if _USD in counts else _dominant(counts)
+    return currencies
+
+
+def _in_report_currency(reports: list[SecFact], currencies: dict[object, str]) -> list[SecFact]:
+    kept = [
         fact
         for fact in reports
-        if (unit := str(fact.get("unit") or "")) == _USD or not unit.startswith(_CURRENCY_PREFIX)
+        if not (currency := _currency(fact.get("unit")))
+        or currency == currencies.get(fact["report_id"], currency)
     ]
+    return reports if len(kept) == len(reports) else kept
+
+
+def _annual_reports_of(facts: Iterable[SecFact]) -> dict[object, tuple[str, str]]:
+    return {
+        fact["report_id"]: (fact["report_date"][:10], fact["report_type"])
+        for fact in facts
+        if fact["report_type"] in _PRICE_ANNUAL_REPORT_TYPES and fact["fact_name"] in _REPORT_DAY_FACTS
+    }
+
+
+def _foreign_annual_report_days(
+    annual: dict[object, tuple[str, str]], currencies: dict[object, str]
+) -> SeriesDict:
+    days: SeriesDict = {}
+    for report_id, (day, report_type) in annual.items():
+        foreign = report_type in _FOREIGN_ANNUAL_REPORT_TYPES or currencies.get(report_id, _USD) != _USD
+        days[day] = max(days.get(day) or 0.0, float(foreign))
+    return dict(sorted(days.items()))
+
+
+_SHORT_HOLD = datetime.timedelta(days=IndicatorUtils.BORDER_MAX_GAP_DAYS)
+_LONG_HOLD = datetime.timedelta(days=IndicatorUtils.BORDER_FOREIGN_MAX_GAP_DAYS)
+
+
+def _foreign_hold_end_days(
+    series: SeriesDict, foreign_days: frozenset[datetime.date], annual_days: list[str]
+) -> set[str]:
+    if not foreign_days:
+        return set()
+    days = sorted(series)
+    today = datetime.date.today()
+    ends: set[str] = set()
+    for position, day in enumerate(days):
+        start = _calendar_day(day)
+        if start is None or start not in foreign_days:
+            continue
+        later = bisect.bisect_right(annual_days, day[:10])
+        if later == len(annual_days):
+            continue
+        end = max(start + _SHORT_HOLD, datetime.date.fromisoformat(annual_days[later]))
+        following = _calendar_day(days[position + 1]) if position + 1 < len(days) else None
+        if end < start + _LONG_HOLD and end <= today and (following is None or end < following):
+            ends.add(end.isoformat())
+    return ends
 
 
 _REPORT_ID = operator.itemgetter("report_id")
@@ -842,7 +943,7 @@ def _annual_reports(named_reports: list[SecFact]) -> list[tuple[str, str]]:
         {
             (fact["report_date"][:10], fact["report_id"])
             for fact in named_reports
-            if fact["report_type"] == "10-K"
+            if fact["report_type"] in _ANNUAL_REPORT
         }
     )
 
@@ -850,8 +951,9 @@ def _annual_reports(named_reports: list[SecFact]) -> list[tuple[str, str]]:
 def _series_end_days(
     series: SeriesDict, named_reports: list[SecFact], annual_reports: list[tuple[str, str]]
 ) -> set[str]:
-    """Days of the 10-K reports that end the series: the first 10-K after a report with the fact
-    that does not have the fact, where the series holds a value other than zero up to that day."""
+    """Days of the annual reports that end the series: the first annual report after a report
+    with the fact that does not have the fact, where the series holds a value other than zero up
+    to that day."""
     own_ids = {fact["report_id"] for fact in named_reports}
     own_days = {fact["report_date"][:10] for fact in named_reports}
     events = sorted(
@@ -968,7 +1070,7 @@ def _sibling_zero_days(
     zero_days = {day for day in sibling_days - own_days if day not in series and day > first}
     if fact_name not in _DEBT_FACTS:
         return zero_days
-    # a debt tag given in the 10-K alone stays through the 10-Q that give no debt tag at all
+    # a debt tag given in the annual report alone stays through the 10-Q that give no debt tag
     first_quarterly = min(report_days.filed(fact_name, _QUARTERLY_REPORT), default=None)
     debt_days = report_days.filed_any(_DEBT_FACTS, _QUARTERLY_REPORT)
     annual_days = report_days.filed_any(siblings, _ANNUAL_REPORT)
@@ -994,10 +1096,10 @@ def _candidate_stale_days(
     if not series or not any(reports_by_name.get(other) for other in others):
         return set()
     first = min(series)
-    own_days = _filed_days(_without_segment(named_reports), _QF_REPORT_TYPES)
+    own_days = _filed_days(_without_segment(named_reports), _REPLACING_REPORT_TYPES)
     return {
         day
-        for day in report_days.filed_any(others, _QF_REPORT_TYPES) - own_days
+        for day in report_days.filed_any(others, _REPLACING_REPORT_TYPES) - own_days
         if day > first and day not in series
     }
 
@@ -1026,8 +1128,21 @@ def _iter_series(
                 raw_by_name[name] = [report]
             else:
                 named.append(report)
+        currencies = (
+            _report_currencies(cik_reports[1])
+            if _has_currency_besides_usd(cik_reports[1])
+            else {}
+        )
+        annual = _annual_reports_of(
+            fact for name in _REPORT_DAY_FACTS for fact in raw_by_name.get(name, [])
+        )
+        annual_days = sorted(
+            {day for day, report_type in annual.values() if report_type in _ANNUAL_ORIGINAL_TYPES}
+        )
         all_by_name = {
-            name: _without_old_comparatives(_in_usd(reports))
+            name: _without_old_comparatives(
+                _in_report_currency(reports, currencies) if currencies else reports
+            )
             for name, reports in raw_by_name.items()
         }
         if _SHARES_FACT in all_by_name:
@@ -1082,7 +1197,16 @@ def _iter_series(
             series = _point_in_time_series(fact_name, year_to_date, named_reports, by_segments)
             if resets.get(fact_name):
                 series = dict(sorted({**series, **resets[fact_name]}.items()))
-            gap_days = IndicatorUtils.gap_zero_days(series) if fact_name in _GAP_FIELDS else set()
+            foreign_days = _foreign_annual_days(named_reports)
+            gap_days = (
+                IndicatorUtils.gap_zero_days(series, foreign_days)
+                if fact_name in _GAP_FIELDS
+                else set()
+            )
+            hold_ends = _foreign_hold_end_days(series, foreign_days, annual_days)
+            if hold_ends:
+                series = dict(sorted({**series, **dict.fromkeys(hold_ends, 0.0)}.items()))
+                gap_days |= hold_ends
             end_days = (
                 _series_end_days(series, named_reports, annual_reports)
                 if time_period == "ltm" and fact_name in _ENDING_FACTS
@@ -1115,6 +1239,12 @@ def _iter_series(
             if fact_name == _SHARES_FACT:
                 fields.append(
                     (SHARES_PERIOD_FIELD, _shares_period_days(reports_by_name.get(fact_name, [])))
+                )
+                fields.append(
+                    (
+                        FOREIGN_ANNUAL_REPORT_FIELD,
+                        _foreign_annual_report_days(annual, currencies),
+                    )
                 )
         if concepts:
             frame = _DayFrame(tag_series, tag_gaps)
@@ -1233,6 +1363,28 @@ def _nan_stack(template: xr.DataArray, dim: str, labels: Collection[str]) -> xr.
     )
     stacked.encoding = dict(template.encoding)  # as xr.concat of copies of the template
     return stacked
+
+
+def _drop_foreign_prices(
+    indicators: xr.DataArray,
+    merged_data: xr.DataArray,
+    builders: dict[str, IndicatorSpec],
+    names: Sequence[str],
+) -> None:
+    """After the ffill: it must not carry the prices of the days before a foreign report."""
+    if FOREIGN_ANNUAL_REPORT_FIELD not in merged_data.coords["field"].values:
+        return
+    slab_dims = [dim for dim in indicators.dims if dim != "field"]
+    foreign_field = merged_data.sel(field=FOREIGN_ANNUAL_REPORT_FIELD, drop=True)
+    foreign = foreign_field.transpose(*slab_dims).values == 1
+    if not foreign.any():
+        return
+    values = np.moveaxis(indicators.values, indicators.dims.index("field"), 0)
+    positions = _label_all_positions(indicators, "field")
+    for name in dict.fromkeys(names):
+        if builders[name]["build"] in _SPLIT_CUMPROD_BUILDERS:
+            for position in positions[name].tolist():
+                values[position][foreign] = np.nan
 
 
 def _ffill_fields_in_place(arr: xr.DataArray, dim: str, fields: Sequence[str]) -> None:
@@ -1932,8 +2084,13 @@ def build_market_capitalization(fundamental_facts: xr.DataArray) -> xr.DataArray
     close_price = fundamental_facts.sel(field="close")
     split_cumprod = fundamental_facts.sel(field="split_cumprod", drop=True)
     shares_split_cumprod = _at_days(split_cumprod, fundamental_facts.sel(field=SHARES_PERIOD_FIELD))
-
-    return shares * close_price / shares_split_cumprod
+    capitalization = shares * close_price / shares_split_cumprod
+    if FOREIGN_ANNUAL_REPORT_FIELD not in fundamental_facts.coords["field"].values:
+        return capitalization
+    foreign = fundamental_facts.sel(field=FOREIGN_ANNUAL_REPORT_FIELD, drop=True) == 1
+    if not foreign.values.any():
+        return capitalization
+    return capitalization.where(~foreign)
 
 
 def build_ev_divide_by_ebitda(fundamental_facts: xr.DataArray) -> xr.DataArray:

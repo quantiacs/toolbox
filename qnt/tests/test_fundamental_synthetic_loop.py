@@ -280,7 +280,7 @@ def test_facts_not_in_axis_assets_are_not_requested(monkeypatch: pytest.MonkeyPa
     sf.get_computed_facts(make_market(TIMES, ASSETS), ["ind"], "ltm", identity_builder([FACT_A]))
     ciks, facts, kwargs = sc.load_facts_calls[0]
     assert ciks == ["c1"]
-    assert facts == [FACT_A]
+    assert facts == list(dict.fromkeys([FACT_A, *sf._REPORT_DAY_FACTS]))
     assert kwargs["min_date"] == dt.date(2020, 1, 2) - dt.timedelta(days=730)
     assert kwargs["max_date"] == dt.date(2020, 1, 7)
     assert kwargs["skip_segment"] is False

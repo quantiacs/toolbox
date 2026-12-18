@@ -2,7 +2,9 @@
 
 Every expected value is read from the statements and the notes of the report itself
 (https://www.sec.gov/Archives/edgar/data/<report>/R<n>.htm), in millions of USD,
-and is checked on the day the report was filed.
+and is checked on the day the report was filed. The figures of a 20-F are in its reporting
+currency, unless the report gives the line in USD too (the per-share lines as well); the
+per-share figures are not in millions.
 """
 import functools
 import os
@@ -12,7 +14,10 @@ import pytest
 os.environ['API_KEY'] = "default"
 
 INDICATORS = ['debt', 'interest_expense', 'total_revenue', 'operating_income', 'income_before_taxes',
-              'income_before_income_taxes']
+              'income_before_income_taxes', 'net_income', 'eps', 'cash_and_cash_equivalents']
+PER_SHARE = {'eps'}
+# the assets of the NASDAQ-100 alone
+NDX_ASSETS = {'NAS:ASML', 'NAS:PDD', 'NAS:CHKP', 'NAS:JD', 'NAS:NBIS'}
 
 # (asset, day of the 10-K, report, {indicator: figure of the report})
 REPORTS = [
@@ -646,6 +651,50 @@ REPORTS = [
     ('NAS:HST', '2026-02-25', '1070750/000107075026000054', {
         'debt': 5077,  # total debt
     }),
+    # 20-F filers: the year of the 20-F is the LTM from its filing day
+    ('NAS:ASML', '2024-02-14', '937966/000093796624000008', {  # R3, in millions of EUR
+        'total_revenue': 27558.5,  # total net sales
+        'operating_income': 9042.3,  # income from operations
+        'net_income': 7839.0,
+        'eps': 19.89,  # diluted net income per ordinary share, EUR
+    }),
+    ('NAS:PDD', '2024-04-25', '1737806/000110465924051610', {  # R4, the USD column where given
+        'total_revenue': 34879.253,
+        'operating_income': 8267.548,  # operating profit
+        'net_income': 8454.562,
+        'eps': 1.45,  # diluted, USD
+    }),
+    # the 20-F of a year gives the USD column (the currency of the report): interest expenses nil
+    ('NAS:PDD', '2025-04-28', '1737806/000141057825000951', {  # R4
+        'interest_expense': 0,  # interest expenses: nil in 2024 (RMB43,987 thousand in 2023)
+        'total_revenue': 53955.324,
+        'net_income': 15403.464,
+        'eps': 2.6,  # diluted, USD
+    }),
+    # the year of a 20-F stays until the next 20-F, filed 385 days later on 2025-03-05
+    ('NAS:ASML', '2025-03-03', '937966/000093796624000008', {  # R3 of the 20-F for 2023, EUR
+        'total_revenue': 27558.5,
+        'net_income': 7839.0,
+        'eps': 19.89,
+    }),
+    # the 20-F changes the revenue tag from Revenues to RevenueFromContractWith...
+    ('NYS:SE', '2019-03-01', '1703399/000114420419011639', {  # R4, in thousands of USD
+        'total_revenue': 826.968,
+    }),
+    # the 20-F changes the tag of the income before taxes; the tag of 2021 is not held
+    ('NAS:CHKP', '2023-04-27', '1015922/000119312523122355', {  # R4
+        'income_before_taxes': 928.3,  # income before taxes on income
+    }),
+    # the annual report of 2019 is a 20-F/A: the tag of 2018 is not held
+    ('NAS:NBIS', '2020-04-02', '1513845/000155837020003563', {  # R4, the USD column
+        'income_before_taxes': 289.9,  # income before income tax expense
+    }),
+    # the balance sheet in its USD column (RMB, US$ and RMB columns): no RMB line in the USD values
+    ('NAS:JD', '2026-04-16', '1549802/000119312526157870', {  # R2
+        'cash_and_cash_equivalents': 19660,
+        # short-term debts + unsecured senior notes (current, non-current) + long-term debts
+        'debt': 1146 + 502 + 2974 + 5959,
+    }),
 ]
 
 
@@ -654,10 +703,11 @@ def load_indicators(asset):
     import qnt.data as qndata
     import qnt.data.secgov_fundamental as fundamental
 
-    market_data = qndata.stocks.load_spx_data(min_date="2019-01-01", max_date="2026-12-10",
-                                              dims=("time", "field", "asset"),
-                                              assets=[asset],
-                                              forward_order=True)
+    load = qndata.stocks.load_ndx_data if asset in NDX_ASSETS else qndata.stocks.load_spx_data
+    market_data = load(min_date="2019-01-01", max_date="2026-12-10",
+                       dims=("time", "field", "asset"),
+                       assets=[asset],
+                       forward_order=True)
     return fundamental.load_indicators_for(market_data, INDICATORS)
 
 
@@ -678,6 +728,8 @@ NOT_REACHED = {
     ('NYS:BXP', 'debt'): 'the mortgage and the senior notes have no tag the library reads',
     ('NAS:HST', 'debt'): 'the senior notes and the credit facility have no tag the library reads',
     ('NYS:EQR', 'debt'): 'the balance lines have tags of the company; LongTermDebt is the principal of the notes',
+    ('NAS:JD', 'debt'): 'the long-term debts are filed as LongTermLoansFromBank and the current notes as '
+                        'SeniorNotesCurrent in USD; LongTermDebt is in RMB only',
 }
 
 
@@ -700,4 +752,5 @@ CASES = [
 def test_indicator_equals_the_figure_of_the_report(asset, day, indicator, expected):
     series = load_indicators(asset).sel(field=indicator, asset=asset).to_pandas()
 
-    assert series.loc[day] / 1000000 == pytest.approx(expected, abs=0.05)
+    scale = 1 if indicator in PER_SHARE else 1000000
+    assert series.loc[day] / scale == pytest.approx(expected, abs=0.05)

@@ -352,7 +352,8 @@ def test_computed_facts_are_ordered_by_first_appearance(
     assert list(result.field.values) == expected
     assert len(scenario.load_facts_calls) == 1
     _, facts, _ = scenario.load_facts_calls[0]
-    assert facts == expected
+    # with the main lines that give the currency of a report
+    assert facts == [*expected, *sf._REPORT_DAY_FACTS]
 
 
 def test_indicator_dicts_load_facts_in_order_of_first_appearance(

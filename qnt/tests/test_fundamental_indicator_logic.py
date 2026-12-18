@@ -1063,7 +1063,9 @@ def test_short_term_investments_requests_the_cash_facts(
     patch_fundamental_loaders(monkeypatch, [asset("AAA", "c1")], [])
     monkeypatch.setattr(sf, "load_facts", fake_facts)
     result = sf.load_indicators_for(make_market(CASH_TIMES, ["AAA"]), ["short_term_investments"])
-    assert [sorted(names) for names in requested] == [sorted([STI, *sf._CASH_FACTS, TOTAL_ASSETS])]
+    assert [sorted(names) for names in requested] == [
+        sorted({STI, *sf._CASH_FACTS, TOTAL_ASSETS, *sf._REPORT_DAY_FACTS})
+    ]
     assert_cell(result, "AAA", "short_term_investments", [NAN, 7.0, 0.0, 9.0])
 
 
@@ -1416,7 +1418,7 @@ def test_interest_indicators_request_the_successor_and_continue_through_the_tag_
     patch_fundamental_loaders(monkeypatch, [asset("AAA", "c1")], [])
     monkeypatch.setattr(sf, "load_facts", fake_facts)
     result = sf.load_indicators_for(make_market(INTEREST_TIMES, ["AAA"]), [indicator])
-    assert [sorted(names) for names in requested] == [sorted(loaded)]
+    assert [sorted(names) for names in requested] == [sorted({*loaded, *sf._REPORT_DAY_FACTS})]
     assert_cell(result, "AAA", indicator, [40.0, 43.0, 46.0, 50.0, 52.0, 52.0])
 
 
@@ -2274,11 +2276,12 @@ def test_indicators_with_ending_tags_load_the_assets_fact_for_ltm_only(
     ):
         computed_tags(market, names, period)
     income = [IBT, NET_INCOME, INCOME_TAX, IBT_EX, PROFIT_LOSS, NET_INCOME_COMMON]
+    # the main lines that give the currency of a report are loaded with every request
     assert [sorted(names) for names in requested] == [
-        sorted([*income, TOTAL_ASSETS]),
-        sorted(income),
-        sorted([NET_INCOME, NET_INCOME_COMMON, PROFIT_LOSS, MINORITY_INCOME]),
-        sorted([TOTAL_ASSETS, *income]),
+        sorted({*income, TOTAL_ASSETS, *sf._REPORT_DAY_FACTS}),
+        sorted({*income, *sf._REPORT_DAY_FACTS}),
+        sorted({NET_INCOME, NET_INCOME_COMMON, PROFIT_LOSS, MINORITY_INCOME, *sf._REPORT_DAY_FACTS}),
+        sorted({TOTAL_ASSETS, *income, *sf._REPORT_DAY_FACTS}),
     ]
 
 
@@ -3070,7 +3073,9 @@ def test_debt_part_without_a_fact_on_a_report_is_zero(
     monkeypatch.setattr(sf, "load_facts", fake_facts)
     market = make_market(["2020-02-21", "2020-05-11"], ["AAA"])
     result = sf.load_indicators_for(market, ["debt"], period)
-    assert requested == [[*sf.GLOBAL_INDICATORS["debt"]["facts"], TOTAL_ASSETS]]
+    assert requested == [
+        [*sf.GLOBAL_INDICATORS["debt"]["facts"], TOTAL_ASSETS, NET_INCOME, PROFIT_LOSS, SHARES_TAG]
+    ]
     assert_cell(result, "AAA", "debt", [150.0, 60.0])
 
 
@@ -3600,6 +3605,92 @@ def test_debt_given_by_product_only_is_summed_and_other_currencies_are_dropped(
     assert_cell(result, "AAA", "debt", [100.0])
 
 
+_NET_INCOME_TAG = "us-gaap:NetIncomeLoss"
+
+
+@pytest.mark.parametrize("report_type", ["20-F", "20-F/A", "40-F", "40-F/A"])
+def test_year_of_a_foreign_annual_report_is_the_ltm_from_its_filing_day(
+    monkeypatch: pytest.MonkeyPatch, report_type: str
+) -> None:
+    def year(name: str, end_year: int, value: float, report_date: str) -> SecFact:
+        return period_fact(
+            name, f"{end_year}-01-01", f"{end_year}-12-31", value, report_type, report_date
+        )
+
+    reports = [
+        year(_NET_INCOME_TAG, 2019, 100.0, "2020-04-24"),
+        year(REVENUES, 2019, 500.0, "2020-04-24"),
+        # the half year of a 6-K is not taken
+        period_fact(_NET_INCOME_TAG, "2020-01-01", "2020-06-30", 30.0, "6-K", "2020-09-01"),
+        period_fact(REVENUES, "2020-01-01", "2020-06-30", 200.0, "6-K", "2020-09-01"),
+        year(_NET_INCOME_TAG, 2020, 120.0, "2021-04-23"),
+        year(REVENUES, 2020, 600.0, "2021-04-23"),
+    ]
+    patch_fundamental_loaders(monkeypatch, [asset("AAA", "c1")], [("c1", reports)])
+    market = make_market(["2020-04-23", "2020-04-24", "2020-09-02", "2021-04-23"], ["AAA"])
+    result = sf.load_indicators_for(market, ["net_income", "total_revenue"])
+    assert_cell(result, "AAA", "net_income", [np.nan, 100.0, 100.0, 120.0])
+    assert_cell(result, "AAA", "total_revenue", [np.nan, 500.0, 500.0, 600.0])
+
+
+def test_other_currency_is_dropped_only_in_the_report_in_usd(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def year(end_year: int, value: float, unit: str, report_date: str) -> SecFact:
+        fact = period_fact(
+            _NET_INCOME_TAG, f"{end_year}-01-01", f"{end_year}-12-31", value, "10-K", report_date
+        )
+        fact["unit"] = unit
+        return fact
+
+    earlier = [
+        year(2018, 90.0, "iso4217:CAD", "2019-02-20"),
+        year(2019, 100.0, "iso4217:CAD", "2020-02-20"),
+        year(2018, 90.0, "iso4217:CAD", "2020-02-20"),
+    ]
+    later = [
+        year(2020, 80.0, "iso4217:USD", "2021-02-20"),
+        year(2020, 104.0, "iso4217:CAD", "2021-02-20"),
+        year(2019, 75.0, "iso4217:USD", "2021-02-20"),
+    ]
+    days = ["2019-02-21", "2020-02-21", "2020-06-01"]
+    patch_fundamental_loaders(monkeypatch, [asset("AAA", "c1")], [("c1", earlier)])
+    cut = sf.load_indicators_for(make_market(days, ["AAA"]), ["net_income"])
+    patch_fundamental_loaders(monkeypatch, [asset("AAA", "c1")], [("c1", earlier + later)])
+    full = sf.load_indicators_for(make_market([*days, "2021-02-22"], ["AAA"]), ["net_income"])
+    assert_cell(cut, "AAA", "net_income", [90.0, 100.0, 100.0])
+    assert_cell(full, "AAA", "net_income", [90.0, 100.0, 100.0, 80.0])
+
+
+def test_per_share_in_other_currency_is_dropped_only_in_the_report_in_usd(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def per_share(end_year: int, value: float, currency: str, report_date: str) -> SecFact:
+        fact = period_fact(
+            sf._EPS_DILUTED, f"{end_year}-01-01", f"{end_year}-12-31", value, "20-F", report_date
+        )
+        fact["unit"] = [f"iso4217:{currency}", "shares"]
+        return fact
+
+    # the later report gives its net income in USD too: the report is in USD
+    main_line = period_fact(_NET_INCOME_TAG, "2020-01-01", "2020-12-31", 1.0, "20-F", "2021-04-23")
+    main_line["unit"] = "iso4217:USD"
+    earlier = [per_share(2019, 10.0, "CNY", "2020-04-24")]
+    later = [
+        per_share(2020, 14.0, "CNY", "2021-04-23"),
+        per_share(2020, 2.0, "USD", "2021-04-23"),
+        per_share(2019, 10.0, "CNY", "2021-04-23"),
+        main_line,
+    ]
+    days = ["2020-04-24", "2020-09-01"]
+    patch_fundamental_loaders(monkeypatch, [asset("AAA", "c1")], [("c1", earlier)])
+    cut = sf.load_indicators_for(make_market(days, ["AAA"]), ["eps"])
+    patch_fundamental_loaders(monkeypatch, [asset("AAA", "c1")], [("c1", earlier + later)])
+    full = sf.load_indicators_for(make_market([*days, "2021-04-23"], ["AAA"]), ["eps"])
+    assert_cell(cut, "AAA", "eps", [10.0, 10.0])
+    assert_cell(full, "AAA", "eps", [10.0, 10.0, 2.0])
+
+
 def test_tag_given_only_for_a_period_long_past_is_not_the_value_of_the_report(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3690,3 +3781,303 @@ def test_computed_facts_keep_the_tag_fields_of_the_indicator(
     if indicator == "total_revenue":
         assert facts.sel(field=revenue, asset="AAA").values.tolist() == [400.0, 420.0]
         assert facts.sel(field="concept:revenue", asset="AAA").values.tolist() == [400.0, 420.0]
+
+
+# 20-F and 40-F filers: one currency per report, the prices, the gaps and the replaced tags
+
+SHARES_TAG = "dei:EntityCommonStockSharesOutstanding"
+SHORT_BORROWINGS = "us-gaap:ShortTermBorrowings"
+LONG_TERM_DEBT = "us-gaap:LongTermDebt"
+CASH_TAG = "us-gaap:CashAndCashEquivalentsAtCarryingValue"
+SHORT_INVESTMENTS = "us-gaap:ShortTermInvestments"
+
+
+def in_currency(fact: SecFact, currency: str) -> SecFact:
+    fact["unit"] = f"iso4217:{currency}"
+    return fact
+
+
+def balance_in(
+    name: str, day: str, value: float, currency: str, report_type: str, report_date: str
+) -> SecFact:
+    fact = sec_fact(name, day, None, value, report_type, report_date, report_date)
+    return in_currency(fact, currency)
+
+
+def year_in(
+    name: str, end_year: int, value: float, currency: str, report_type: str, report_date: str
+) -> SecFact:
+    fact = period_fact(
+        name, f"{end_year}-01-01", f"{end_year}-12-31", value, report_type, report_date
+    )
+    return in_currency(fact, currency)
+
+
+def priced_market(times: list[str], assets: list[str]) -> xr.DataArray:
+    market = make_market(times, assets)
+    split_cumprod = xr.ones_like(market).assign_coords(field=["split_cumprod"])
+    return xr.concat([market, split_cumprod], "field")
+
+
+def test_a_report_keeps_the_facts_of_its_one_currency(monkeypatch: pytest.MonkeyPatch) -> None:
+    usd = "2021-04-16"  # gives its main lines in USD too: the report is in USD
+    cny = "2022-04-20"  # without USD: its main lines are in CNY
+    reports = [
+        balance_in(TOTAL_ASSETS, "2020-12-31", 1000.0, "USD", "20-F", usd),
+        balance_in(TOTAL_ASSETS, "2020-12-31", 6500.0, "CNY", "20-F", usd),
+        year_in(NET_INCOME, 2020, 10.0, "USD", "20-F", usd),
+        year_in(NET_INCOME, 2020, 65.0, "CNY", "20-F", usd),
+        balance_in(SHORT_BORROWINGS, "2020-12-31", 100.0, "USD", "20-F", usd),
+        balance_in(SHORT_BORROWINGS, "2020-12-31", 650.0, "CNY", "20-F", usd),
+        # given in CNY alone: no value in the report in USD
+        balance_in(LONG_TERM_DEBT, "2020-12-31", 3000.0, "CNY", "20-F", usd),
+        balance_in(CASH_TAG, "2020-12-31", 300.0, "USD", "20-F", usd),
+        balance_in(CASH_TAG, "2020-12-31", 1950.0, "CNY", "20-F", usd),
+        balance_in(TOTAL_ASSETS, "2021-12-31", 7000.0, "CNY", "20-F", cny),
+        year_in(NET_INCOME, 2021, 70.0, "CNY", "20-F", cny),
+        balance_in(SHORT_BORROWINGS, "2021-12-31", 700.0, "CNY", "20-F", cny),
+        balance_in(LONG_TERM_DEBT, "2021-12-31", 3100.0, "CNY", "20-F", cny),
+        balance_in(CASH_TAG, "2021-12-31", 2100.0, "CNY", "20-F", cny),
+        # given in HKD alone: no value in the report in CNY
+        balance_in(SHORT_INVESTMENTS, "2021-12-31", 500.0, "HKD", "20-F", cny),
+    ]
+    patch_fundamental_loaders(monkeypatch, [asset("AAA", "c1")], [("c1", reports)])
+    market = make_market(["2021-04-19", "2022-04-21"], ["AAA"])
+    result = sf.load_indicators_for(market, ["debt", "net_debt", "net_income"])
+    assert_cell(result, "AAA", "debt", [100.0, 3800.0])
+    assert_cell(result, "AAA", "net_debt", [-200.0, 1700.0])
+    assert_cell(result, "AAA", "net_income", [10.0, 70.0])
+
+
+@pytest.mark.parametrize(
+    ("quarter_currency", "expected"),
+    [
+        ("CAD", {"2020-02-20": 100.0, "2020-05-08": 110.0}),
+        # the year in CAD, the year-to-date periods in USD: no LTM
+        ("USD", {"2020-02-20": 100.0}),
+    ],
+)
+def test_ltm_of_a_quarter_report_needs_its_parts_in_one_currency(
+    quarter_currency: str, expected: SeriesDict
+) -> None:
+    def part(
+        start: str, end: str, value: float, report_type: str, day: str, currency: str
+    ) -> SecFact:
+        return in_currency(period_fact(NET_INCOME, start, end, value, report_type, day), currency)
+
+    facts = [
+        part("2019-01-01", "2019-12-31", 100.0, "10-K", "2020-02-20", "CAD"),
+        part("2020-01-01", "2020-03-31", 30.0, "10-Q", "2020-05-08", quarter_currency),
+        part("2019-01-01", "2019-03-31", 20.0, "10-Q", "2020-05-08", quarter_currency),
+    ]
+    assert_series(IndicatorUtils.get_ltm_from_year_to_date(facts, fill_gaps=False), expected)
+
+
+def test_foreign_annual_report_without_a_year_at_its_end_gives_no_ltm() -> None:
+    # a change of the fiscal year: the newest period of the 20-F is a half year
+    facts = [
+        period_fact(NET_INCOME, "2019-01-01", "2019-12-31", 100.0, "20-F", "2020-04-20"),
+        period_fact(NET_INCOME, "2020-01-01", "2020-06-30", 60.0, "20-F", "2020-10-20"),
+        period_fact(NET_INCOME, "2019-01-01", "2019-06-30", 50.0, "20-F", "2020-10-20"),
+    ]
+    assert_series(
+        IndicatorUtils.get_ltm_from_year_to_date(facts, fill_gaps=False), {"2020-04-20": 100.0}
+    )
+
+
+def priced_company(
+    cik: str, filings: list[tuple[str, str, str]]
+) -> tuple[str, list[SecFact]]:
+    """(report type, report day, currency) of the annual reports of a company with 10 shares."""
+    facts: list[SecFact] = []
+    for report_type, day, currency in filings:
+        year_end = f"{int(day[:4]) - 1}-12-31"
+        facts += [
+            balance_in(TOTAL_ASSETS, year_end, 1000.0, currency, report_type, day),
+            year_in(NET_INCOME, int(day[:4]) - 1, 50.0, currency, report_type, day),
+            sec_fact(SHARES_TAG, day, None, 10.0, report_type, day, day),
+        ]
+    return (cik, facts)
+
+
+def test_prices_give_no_indicator_where_the_latest_annual_report_is_foreign_or_not_in_usd(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    companies = [
+        priced_company("c1", [("20-F", "2020-02-20", "USD")]),
+        priced_company("c2", [("10-K", "2020-02-20", "USD")]),
+        priced_company("c3", [("10-K", "2020-02-20", "EUR")]),
+        # a 40-F, then a 10-K: the prices give the indicators from the day of the 10-K
+        priced_company("c4", [("40-F", "2020-02-20", "USD"), ("10-K", "2021-02-19", "USD")]),
+        # a 10-K, then a 20-F: no indicator from the day of the 20-F, not the last one held
+        priced_company("c5", [("10-K", "2020-02-20", "USD"), ("20-F", "2021-02-19", "USD")]),
+    ]
+    ids = ["AAA", "BBB", "CCC", "DDD", "EEE"]
+    assets = [asset(asset_id, f"c{n}") for n, asset_id in enumerate(ids, start=1)]
+    patch_fundamental_loaders(monkeypatch, assets, companies)
+    market = priced_market(["2020-03-02", "2020-06-01", "2021-03-01"], ids)
+    result = sf.load_indicators_for(market, [*PRICE_INDICATORS, "net_income"])
+    # close: 100 + 5 * time + asset
+    assert_cell(result, "BBB", "market_capitalization", [1010.0, 1060.0, 1110.0])
+    assert_cell(result, "BBB", "p_divide_by_e", [20.2, 21.2, 22.2])
+    assert_cell(result, "DDD", "market_capitalization", [NAN, NAN, 1130.0])
+    assert_cell(result, "DDD", "p_divide_by_e", [NAN, NAN, 22.6])
+    assert_cell(result, "EEE", "market_capitalization", [1040.0, 1090.0, NAN])
+    assert_cell(result, "EEE", "p_divide_by_e", [20.8, 21.8, NAN])
+    for name in PRICE_INDICATORS:
+        assert_cell(result, "AAA", name, [NAN, NAN, NAN])
+        assert_cell(result, "CCC", name, [NAN, NAN, NAN])
+        assert np.isnan(result.sel(asset="EEE", field=name).values[2])
+    for asset_id in ids:
+        assert_cell(result, asset_id, "net_income", [50.0, 50.0, 50.0])
+
+
+@pytest.mark.parametrize(
+    ("report_type", "expected"),
+    [
+        # 2024-02-14 + 380 days = 2025-02-28; + 460 days = 2025-05-19
+        ("20-F", [100.0, 100.0, 120.0, 120.0]),
+        ("40-F", [100.0, 100.0, 120.0, 120.0]),
+        ("10-K", [100.0, 0.0, 120.0, 120.0]),
+    ],
+)
+def test_year_of_a_foreign_annual_report_is_held_460_days(
+    monkeypatch: pytest.MonkeyPatch, report_type: str, expected: list[float]
+) -> None:
+    reports = [
+        period_fact(NET_INCOME, "2023-01-01", "2023-12-31", 100.0, report_type, "2024-02-14"),
+        period_fact(EPS_DILUTED, "2023-01-01", "2023-12-31", 100.0, report_type, "2024-02-14"),
+        period_fact(NET_INCOME, "2024-01-01", "2024-12-31", 120.0, report_type, "2025-03-05"),
+        period_fact(EPS_DILUTED, "2024-01-01", "2024-12-31", 120.0, report_type, "2025-03-05"),
+    ]
+    patch_fundamental_loaders(monkeypatch, [asset("AAA", "c1")], [("c1", reports)])
+    market = make_market(["2025-02-27", "2025-03-03", "2025-03-05", "2025-05-20"], ["AAA"])
+    result = sf.load_indicators_for(market, ["net_income", "eps"])
+    assert_cell(result, "AAA", "net_income", expected)
+    assert_cell(result, "AAA", "eps", expected)
+
+
+@pytest.mark.parametrize(
+    ("report_type", "expected"),
+    [("20-F", [100.0, 100.0, 0.0]), ("10-K", [0.0, 0.0, 0.0])],
+)
+def test_year_of_a_foreign_annual_report_ends_460_days_after_its_day(
+    monkeypatch: pytest.MonkeyPatch, report_type: str, expected: list[float]
+) -> None:
+    reports = [
+        period_fact(NET_INCOME, "2023-01-01", "2023-12-31", 100.0, report_type, "2024-02-14"),
+        sec_fact(TOTAL_ASSETS, "2023-12-31", None, 100.0, report_type, "2024-02-14", "2024-02-14"),
+    ]
+    patch_fundamental_loaders(monkeypatch, [asset("AAA", "c1")], [("c1", reports)])
+    market = make_market(["2025-03-03", "2025-05-16", "2025-05-19"], ["AAA"])
+    result = sf.load_indicators_for(market, ["net_income", "assets"])
+    assert_cell(result, "AAA", "net_income", expected)
+    assert_cell(result, "AAA", "assets", expected)
+
+
+@pytest.mark.parametrize("report_type", ["20-F", "20-F/A", "40-F", "40-F/A"])
+def test_a_tag_left_out_of_a_foreign_annual_report_gives_way_to_the_tag_of_the_report(
+    monkeypatch: pytest.MonkeyPatch, report_type: str
+) -> None:
+    def year(name: str, end_year: int, value: float, day: str) -> SecFact:
+        return period_fact(name, f"{end_year}-01-01", f"{end_year}-12-31", value, report_type, day)
+
+    reports = [
+        year(REVENUES, 2017, 414.0, "2018-04-11"),
+        year(IBT, 2017, 40.0, "2018-04-11"),
+        year(INCOME_TAX, 2017, 4.0, "2018-04-11"),
+        # the next report changes the tags of the revenue and of the income before taxes
+        year(CONTRACT_REVENUE, 2018, 827.0, "2019-03-01"),
+        year(IBT_EX, 2018, 30.0, "2019-03-01"),
+        year(INCOME_TAX, 2018, 3.0, "2019-03-01"),
+    ]
+    patch_fundamental_loaders(monkeypatch, [asset("AAA", "c1")], [("c1", reports)])
+    market = make_market(["2018-04-12", "2019-03-01", "2019-04-09"], ["AAA"])
+    result = sf.load_indicators_for(market, ["total_revenue", "income_before_taxes"])
+    assert_cell(result, "AAA", "total_revenue", [414.0, 827.0, 827.0])
+    assert_cell(result, "AAA", "income_before_taxes", [40.0, 30.0, 30.0])
+
+
+def test_foreign_filers_have_no_look_ahead(monkeypatch: pytest.MonkeyPatch) -> None:
+    first = [
+        balance_in(TOTAL_ASSETS, "2019-12-31", 1000.0, "USD", "20-F", "2020-04-20"),
+        balance_in(TOTAL_ASSETS, "2019-12-31", 7000.0, "CNY", "20-F", "2020-04-20"),
+        year_in(NET_INCOME, 2019, 50.0, "USD", "20-F", "2020-04-20"),
+        year_in(NET_INCOME, 2019, 350.0, "CNY", "20-F", "2020-04-20"),
+        year_in(REVENUES, 2019, 500.0, "USD", "20-F", "2020-04-20"),
+        balance_in(SHORT_BORROWINGS, "2019-12-31", 100.0, "USD", "20-F", "2020-04-20"),
+        balance_in(LONG_TERM_DEBT, "2019-12-31", 900.0, "CNY", "20-F", "2020-04-20"),
+        balance_in(CASH_TAG, "2019-12-31", 300.0, "USD", "20-F", "2020-04-20"),
+        sec_fact(SHARES_TAG, "2020-04-01", None, 10.0, "20-F", "2020-04-20", "2020-04-20"),
+    ]
+    later = [
+        # a 10-K in CNY, filed 470 days later, with a new revenue tag
+        balance_in(TOTAL_ASSETS, "2020-12-31", 8000.0, "CNY", "10-K", "2021-08-03"),
+        year_in(NET_INCOME, 2020, 420.0, "CNY", "10-K", "2021-08-03"),
+        year_in(CONTRACT_REVENUE, 2020, 4000.0, "CNY", "10-K", "2021-08-03"),
+        balance_in(LONG_TERM_DEBT, "2020-12-31", 950.0, "CNY", "10-K", "2021-08-03"),
+        sec_fact(SHARES_TAG, "2021-07-01", None, 11.0, "10-K", "2021-08-03", "2021-08-03"),
+        # a 10-K in USD
+        balance_in(TOTAL_ASSETS, "2021-12-31", 1300.0, "USD", "10-K", "2022-03-01"),
+        year_in(NET_INCOME, 2021, 70.0, "USD", "10-K", "2022-03-01"),
+        sec_fact(SHARES_TAG, "2022-02-01", None, 12.0, "10-K", "2022-03-01", "2022-03-01"),
+    ]
+    names = [
+        "net_income", "total_revenue", "eps", "debt", "net_debt", "assets",
+        "market_capitalization", "p_divide_by_e", "ev",
+    ]
+    days = ["2020-04-21", "2021-05-03", "2021-07-26", "2021-08-02"]
+
+    def load(facts: list[SecFact], times: list[str]) -> xr.DataArray:
+        patch_fundamental_loaders(monkeypatch, [asset("AAA", "c1")], [("c1", copy.deepcopy(facts))])
+        return sf.load_indicators_for(priced_market(times, ["AAA"]), names)
+
+    cut = load(first, days)
+    full = load(first + later, [*days, "2021-08-03", "2022-03-01"])
+    for name in names:
+        np.testing.assert_array_equal(
+            np.array(cell(full, "AAA", name)[: len(days)]), np.array(cell(cut, "AAA", name)), name
+        )
+    assert_cell(full, "AAA", "net_income", [50.0, 50.0, 0.0, 0.0, 420.0, 70.0])
+    assert_cell(full, "AAA", "market_capitalization", [NAN] * 5 + [1260.0])
+
+
+@pytest.mark.parametrize("report_type", ["20-F", "40-F", "20-F/A", "40-F/A"])
+def test_prices_give_no_indicator_for_a_foreign_filer_with_its_cover_page_alone(
+    monkeypatch: pytest.MonkeyPatch, report_type: str
+) -> None:
+    # an IFRS filer: of the loaded tags its reports give the shares of the cover page alone
+    shares = [
+        sec_fact(SHARES_TAG, "2020-03-31", None, 10.0, report_type, "2020-06-05", "r1"),
+        sec_fact(SHARES_TAG, "2021-03-31", None, 11.0, report_type, "2021-06-04", "r2"),
+    ]
+    patch_fundamental_loaders(monkeypatch, [asset("AAA", "c1")], [("c1", shares)])
+    market = priced_market(["2020-06-08", "2021-01-04", "2021-06-07"], ["AAA"])
+    result = sf.load_indicators_for(market, [*PRICE_INDICATORS, "shares"])
+    assert_cell(result, "AAA", "shares", [10.0, 10.0, 11.0])
+    for name in PRICE_INDICATORS:
+        assert_cell(result, "AAA", name, [NAN, NAN, NAN])
+
+
+@pytest.mark.parametrize(
+    ("annual_day", "times", "expected"),
+    [
+        # a 10-K before 380 days: the gap zero 380 days after the 20-F (2021-10-28)
+        ("2021-09-24", ["2021-09-27", "2021-10-27", "2021-10-29", "2022-01-10"], [10.0, 10.0, 0.0, 0.0]),
+        # a 10-K 400 days after the 20-F without the tag: zero from the day of the 10-K
+        ("2021-11-17", ["2021-10-27", "2021-11-16", "2021-11-17", "2022-01-10"], [10.0, 10.0, 0.0, 0.0]),
+    ],
+)
+def test_hold_of_a_foreign_annual_point_ends_at_the_next_annual_report(
+    monkeypatch: pytest.MonkeyPatch, annual_day: str, times: list[str], expected: list[float]
+) -> None:
+    reports = [
+        sec_fact(SHARES_TAG, "2020-06-30", None, 10.0, "20-F", "2020-10-13", "r1"),
+        period_fact(NET_INCOME, "2019-07-01", "2020-06-30", 10.0, "20-F", "2020-10-13"),
+        # the 10-K of the new US parent: neither the shares of the cover page nor the net income
+        sec_fact(TOTAL_ASSETS, "2021-06-30", None, 100.0, "10-K", annual_day, "r2"),
+    ]
+    patch_fundamental_loaders(monkeypatch, [asset("AAA", "c1")], [("c1", reports)])
+    result = sf.load_indicators_for(make_market(times, ["AAA"]), ["shares", "net_income"])
+    assert_cell(result, "AAA", "shares", expected)
+    assert_cell(result, "AAA", "net_income", expected)

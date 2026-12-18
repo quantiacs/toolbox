@@ -37,7 +37,8 @@ PeriodKey: TypeAlias = tuple[object, ...]
 PeriodStrategy: TypeAlias = Callable[[list[QuarterPoint], SeriesDict], list[Point]]
 InstantStrategy: TypeAlias = Callable[[list[Point]], list[Point]]
 CustomLtmStrategy: TypeAlias = Callable[[str, Iterable[SecFact]], SeriesDict]
-_TransitionPeriod: TypeAlias = tuple[dt.datetime, dt.datetime, float]
+_TransitionPeriod: TypeAlias = tuple[dt.datetime, dt.datetime, float, str]
+_Year: TypeAlias = tuple[dt.datetime, float, str]
 
 
 @functools.lru_cache(maxsize=1 << 16)
@@ -75,11 +76,17 @@ _YEAR_GAP_DAYS = 360
 _YEAR_END_QUARTER_TOLERANCE = dt.timedelta(days=5)
 _QF_REPORT_TYPES = ("10-Q", "10-Q/A", "10-K", "10-K/A")
 _YEAR_REPORT_TYPES = ("10-K", "10-K/A", "8-K")
-_LTM_ANNUAL_REPORT_TYPES = ("10-K", "10-K/A")
+# the semi-annual 6-K are not taken
+_FOREIGN_ANNUAL_REPORT_TYPES = ("20-F", "20-F/A", "40-F", "40-F/A")
+_LTM_ANNUAL_REPORT_TYPES = ("10-K", "10-K/A", *_FOREIGN_ANNUAL_REPORT_TYPES)
 _QUARTER_REPORT_TYPES = ("10-Q", "10-Q/A")
 # the reports of a change of the fiscal year, with the period from the end of the old fiscal year
 _TRANSITION_REPORT_TYPES = ("10-KT", "10-KT/A", "10-QT", "10-QT/A")
-_YEAR_TO_DATE_REPORT_TYPES = (*_QF_REPORT_TYPES, *_TRANSITION_REPORT_TYPES)
+_YEAR_TO_DATE_REPORT_TYPES = (
+    *_QF_REPORT_TYPES,
+    *_TRANSITION_REPORT_TYPES,
+    *_FOREIGN_ANNUAL_REPORT_TYPES,
+)
 _YEAR_TO_DATE_ANNUAL_REPORT_TYPES = (*_LTM_ANNUAL_REPORT_TYPES, "10-KT", "10-KT/A")
 _AMORTIZATION_REPORT_TYPES = (*_YEAR_REPORT_TYPES, *_QUARTER_REPORT_TYPES)
 _AMORTIZATION_HALF_YEAR_DAYS = (150, 210)
@@ -197,6 +204,45 @@ def _ltm_annual_facts(fact_data: list[SecFact]) -> list[SecFact]:
     return [fact for fact in fact_data if fact["report_type"] in _LTM_ANNUAL_REPORT_TYPES]
 
 
+_REPORT_TYPE = operator.itemgetter("report_type")
+_FOREIGN_ANNUAL_REPORT_TYPE_SET = frozenset(_FOREIGN_ANNUAL_REPORT_TYPES)
+
+
+def _foreign_annual_days(facts: Collection[SecFact]) -> frozenset[dt.date]:
+    if _FOREIGN_ANNUAL_REPORT_TYPE_SET.isdisjoint(map(_REPORT_TYPE, facts)):
+        return frozenset()
+    report_dates = {
+        fact["report_date"]
+        for fact in facts
+        if fact["report_type"] in _FOREIGN_ANNUAL_REPORT_TYPES
+    }
+    return frozenset(_parse_day(report_date).date() for report_date in report_dates)
+
+
+_CURRENCY_PREFIX = "iso4217:"
+_USD = "iso4217:USD"
+
+
+def _currency(unit: str | list[str] | None) -> str:
+    if isinstance(unit, str):
+        return unit if unit.startswith(_CURRENCY_PREFIX) else ""
+    currencies = [part for part in unit or () if part.startswith(_CURRENCY_PREFIX)]
+    if _USD in currencies:
+        return _USD
+    return currencies[0] if currencies else ""
+
+
+def _one_currency(*facts: SecFact) -> str | None:
+    found = ""
+    for fact in facts:
+        currency = _currency(fact.get("unit"))
+        if currency and currency != found:
+            if found:
+                return None
+            found = currency
+    return found
+
+
 def _period_end(fact: SecFact) -> dt.datetime:
     return _parse_day(_period_key(fact)[-1])
 
@@ -238,21 +284,22 @@ def _transition_period(
     if not periods:
         return None
     longest = max(periods, key=_length)
-    return (_parse_day(_period_key(longest)[0]), end, _value(longest))
+    start = _parse_day(_period_key(longest)[0])
+    return (start, end, _value(longest), _currency(longest.get("unit")))
 
 
 def _transition_years(
     report: list[SecFact],
     ends: list[dt.datetime],
     transitions: list[_TransitionPeriod],
-    years: list[tuple[dt.datetime, float]],
-) -> list[tuple[dt.datetime, float]]:
+    years: list[_Year],
+) -> list[_Year]:
     """The years that end with a transition period without a year of their own: the transition
     period plus the period of the report that ends the day before it starts, their lengths making
     a year (the first 10-Q of the new fiscal year gives it as the prior year-to-date period)."""
-    found: list[tuple[dt.datetime, float]] = []
-    for start, end, value in transitions:
-        if any(_is_near(day, end) for day, _ in (*years, *found)):
+    found: list[_Year] = []
+    for start, end, value, currency in transitions:
+        if any(_is_near(day, end) for day, _, _ in (*years, *found)):
             continue
         before = [
             fact
@@ -260,8 +307,12 @@ def _transition_years(
             if _is_near(moment, start - _ONE_DAY)
             and _within(_length(fact) + (end - start).days, _YEAR_DAYS)
         ]
-        if before:
-            found.append((end, value + _value(before[-1])))
+        if not before:
+            continue
+        before_currency = _currency(before[-1].get("unit"))
+        if currency and before_currency and currency != before_currency:
+            continue
+        found.append((end, value + _value(before[-1]), currency or before_currency))
     return found
 
 
@@ -279,10 +330,11 @@ def _ltm_of_quarter_report(
     earlier: list[SecFact],
     earlier_ends: list[dt.datetime],
     end: dt.datetime,
-    years: list[tuple[dt.datetime, float]],
+    years: list[_Year],
 ) -> float | None:
     """The year that ends the day before the year-to-date period of the report, plus this period,
-    less the same period a year before; None without a part."""
+    less the same period a year before; None without a part or with parts in different
+    currencies."""
     year_to_date = [
         fact
         for fact, moment in zip(report, ends, strict=True)
@@ -308,10 +360,16 @@ def _ltm_of_quarter_report(
     prior = last_a_year_before(report, ends)
     if prior is None:
         prior = last_a_year_before(earlier, earlier_ends)
-    year = [value for year_day, value in years if _is_near(year_day, year_end)]
+    year = [
+        (value, currency) for year_day, value, currency in years if _is_near(year_day, year_end)
+    ]
     if prior is None or not year:
         return None
-    return year[-1] + _value(current) - _value(prior)
+    year_value, year_currency = year[-1]
+    currency = _one_currency(current, prior)
+    if currency is None or (currency and year_currency and currency != year_currency):
+        return None
+    return year_value + _value(current) - _value(prior)
 
 
 def _length(fact: SecFact) -> float:
@@ -334,6 +392,8 @@ def _ffill_time(xarr: xr.DataArray) -> xr.DataArray:
 
 class IndicatorUtils:
     BORDER_MAX_GAP_DAYS: ClassVar[int] = 380
+    # a 20-F or a 40-F is filed up to 4 months after the year end, not 3
+    BORDER_FOREIGN_MAX_GAP_DAYS: ClassVar[int] = 460
     BORDER_QUARTER_DAYS: ClassVar[int] = 120
 
     @staticmethod
@@ -369,7 +429,17 @@ class IndicatorUtils:
         return previous_day + dt.timedelta(days=max_gap_days)
 
     @staticmethod
-    def _fill_series_gaps(series: list[Point], max_gap_days: int) -> list[Point]:
+    def _gap_days_after(
+        previous_day: dt.datetime, max_gap_days: int, foreign_days: Collection[dt.date]
+    ) -> int:
+        if foreign_days and previous_day.date() in foreign_days:
+            return max(max_gap_days, IndicatorUtils.BORDER_FOREIGN_MAX_GAP_DAYS)
+        return max_gap_days
+
+    @staticmethod
+    def _fill_series_gaps(
+        series: list[Point], max_gap_days: int, foreign_days: Collection[dt.date] = frozenset()
+    ) -> list[Point]:
         if not series:
             return []
 
@@ -378,38 +448,41 @@ class IndicatorUtils:
 
         for fact in series[1:]:
             gap_days = (fact[1] - previous_fact[1]).days
-            if gap_days >= max_gap_days:
-                restore_null_date = IndicatorUtils._gap_zero_date_after(
-                    previous_fact[1], max_gap_days
-                )
+            limit = IndicatorUtils._gap_days_after(previous_fact[1], max_gap_days, foreign_days)
+            if gap_days >= limit:
+                restore_null_date = IndicatorUtils._gap_zero_date_after(previous_fact[1], limit)
                 filled_series.append([0, restore_null_date])
             filled_series.append(fact)
             previous_fact = fact
 
-        if (dt.datetime.today() - filled_series[-1][1]).days >= max_gap_days:
-            restore_null_date = IndicatorUtils._gap_zero_date_after(
-                filled_series[-1][1], max_gap_days
-            )
+        limit = IndicatorUtils._gap_days_after(filled_series[-1][1], max_gap_days, foreign_days)
+        if (dt.datetime.today() - filled_series[-1][1]).days >= limit:
+            restore_null_date = IndicatorUtils._gap_zero_date_after(filled_series[-1][1], limit)
             filled_series.append([0, restore_null_date])
 
         return filled_series
 
     @staticmethod
-    def gap_zero_days(series: SeriesDict) -> set[str]:
+    def gap_zero_days(
+        series: SeriesDict, foreign_days: Collection[dt.date] = frozenset()
+    ) -> set[str]:
         """Days of the series that hold the zero _fill_series_gaps wrote, not a reported value."""
         days = sorted((_parse_day(day), day) for day in series)
         max_gap_days = IndicatorUtils.BORDER_MAX_GAP_DAYS
         zero_days: set[str] = set()
         for (previous, _), (moment, day) in itertools.pairwise(days):
-            gap_zero_date = IndicatorUtils._gap_zero_date_after(previous, max_gap_days)
+            limit = IndicatorUtils._gap_days_after(previous, max_gap_days, foreign_days)
+            gap_zero_date = IndicatorUtils._gap_zero_date_after(previous, limit)
             if series[day] == 0 and moment == gap_zero_date:
                 zero_days.add(day)
         return zero_days
 
     @staticmethod
-    def build_series_fill_gaps(fact_series_dict: list[Point]) -> list[Point]:
+    def build_series_fill_gaps(
+        fact_series_dict: list[Point], foreign_days: Collection[dt.date] = frozenset()
+    ) -> list[Point]:
         return IndicatorUtils._fill_series_gaps(
-            fact_series_dict, IndicatorUtils.BORDER_MAX_GAP_DAYS
+            fact_series_dict, IndicatorUtils.BORDER_MAX_GAP_DAYS, foreign_days
         )
 
     @staticmethod
@@ -426,11 +499,15 @@ class IndicatorUtils:
 
     @staticmethod
     def build_ltm_with_remove_gaps(
-        quarter_all: list[QuarterPoint], annual_all: SeriesDict
+        quarter_all: list[QuarterPoint],
+        annual_all: SeriesDict,
+        foreign_days: Collection[dt.date] = frozenset(),
     ) -> list[Point]:
         annualized_data = _annualize_quarters(quarter_all)
         merged_data = IndicatorUtils._merge_series(annual_all, annualized_data)
-        return IndicatorUtils._fill_series_gaps(merged_data, IndicatorUtils.BORDER_MAX_GAP_DAYS)
+        return IndicatorUtils._fill_series_gaps(
+            merged_data, IndicatorUtils.BORDER_MAX_GAP_DAYS, foreign_days
+        )
 
     @staticmethod
     def get_filtered(
@@ -526,11 +603,13 @@ class IndicatorUtils:
     def get_ltm_from_year_to_date(
         all_facts: Iterable[SecFact], fill_gaps: bool = True
     ) -> SeriesDict:
-        """LTM on the report days from the facts without segment: the year of a 10-K; in a 10-Q,
-        the year before plus the year-to-date value less the same value a year before."""
-        years: list[tuple[dt.datetime, float]] = []
+        """LTM on the report days from the facts without segment: the year of a 10-K, a 20-F or a
+        40-F; in a 10-Q, the year before plus the year-to-date value less the same value a year
+        before."""
+        years: list[_Year] = []
         transitions: list[_TransitionPeriod] = []
         points: list[Point] = []
+        foreign_days: set[dt.date] = set()
         last_end: dt.datetime | None = None
         earlier: list[SecFact] = []
         earlier_ends: list[dt.datetime] = []
@@ -540,7 +619,7 @@ class IndicatorUtils:
             earlier.extend(report)
             earlier_ends.extend(ends)
             years.extend(
-                (moment, _value(fact))
+                (moment, _value(fact), _currency(fact.get("unit")))
                 for fact, moment in zip(report, ends, strict=True)
                 if _within(_length(fact), _YEAR_DAYS)
             )
@@ -553,19 +632,26 @@ class IndicatorUtils:
                 for fact, moment in zip(report, ends, strict=True)
                 if moment == end and _within(_length(fact), _YEAR_DAYS)
             ]
-            if year_facts and report[0]["report_type"] in _YEAR_TO_DATE_ANNUAL_REPORT_TYPES:
+            report_type = report[0]["report_type"]
+            if year_facts and report_type in _YEAR_TO_DATE_ANNUAL_REPORT_TYPES:
                 points.append([_value(year_facts[-1]), _parse_day(day)])
+                if report_type in _FOREIGN_ANNUAL_REPORT_TYPES:
+                    foreign_days.add(_parse_day(day).date())
+                continue
+            if report_type in _FOREIGN_ANNUAL_REPORT_TYPES:
                 continue
             years.extend(_transition_years(report, ends, transitions, years))
             # a 10-Q with a year ending at its end (the last twelve months) is taken as any 10-Q
             value = _ltm_of_quarter_report(report, ends, earlier, earlier_ends, end, years)
             if value is not None:
                 points.append([value, _parse_day(day)])
-            if report[0]["report_type"] in _TRANSITION_REPORT_TYPES:
+            if report_type in _TRANSITION_REPORT_TYPES:
                 transition = _transition_period(report, ends, end)
                 if transition is not None:
                     transitions.append(transition)
-        filled = IndicatorUtils.build_series_fill_gaps(points) if fill_gaps else points
+        filled = (
+            IndicatorUtils.build_series_fill_gaps(points, foreign_days) if fill_gaps else points
+        )
         return {point[1].date().isoformat(): point[0] for point in filled}
 
 
@@ -627,7 +713,12 @@ class InstantIndicatorBuilder(IndicatorBuilder):
             return {}
 
         series_: list[Point] = [(fact["value"], day) for day, fact in self._report_facts(fact_data)]
-        restore = self.build(series_)
+        if self.build is IndicatorUtils.build_series_fill_gaps:
+            restore = IndicatorUtils.build_series_fill_gaps(
+                series_, _foreign_annual_days(fact_data)
+            )
+        else:
+            restore = self.build(series_)
         return {g[1].strftime("%Y-%m-%d"): g[0] for g in restore}
 
     def build_period_dict(self, fact_data: list[SecFact]) -> dict[str, dt.datetime]:
@@ -678,8 +769,15 @@ class PeriodIndicatorBuilder(IndicatorBuilder):
     def _process_ltm_data(self, fact_data: list[SecFact]) -> SeriesDict:
         quarter_data = self._build_series_qf(fact_data)
         annual_data = self.build_ltm_annual_dict(fact_data)
-        result = self.build_ltm(quarter_data, annual_data)
-        return _ltm_series(result)
+        return _ltm_series(self.build_ltm_points(quarter_data, annual_data, fact_data))
+
+    def build_ltm_points(
+        self, quarters: list[QuarterPoint], annual: SeriesDict, fact_data: list[SecFact]
+    ) -> list[Point]:
+        if self.build_ltm is IndicatorUtils.build_ltm_with_remove_gaps:
+            foreign_days = _foreign_annual_days(_ltm_annual_facts(fact_data))
+            return IndicatorUtils.build_ltm_with_remove_gaps(quarters, annual, foreign_days)
+        return self.build_ltm(quarters, annual)
 
     def build_quarter_points(self, fact_data: list[SecFact]) -> list[QuarterPoint]:
         return self._build_series_qf(fact_data)
@@ -781,8 +879,7 @@ class _SharedPeriodSeries:
         if periods == "ltm":
             quarters = self._quarter_data()
             annual = self._builder.build_ltm_annual_dict(self._facts)
-            result = self._builder.build_ltm(quarters, annual)
-            return _ltm_series(result)
+            return _ltm_series(self._builder.build_ltm_points(quarters, annual, self._facts))
         if periods == "qf":
             return _quarter_series(self._quarter_data())
         return self._builder.build_annual_dict(self._facts)
