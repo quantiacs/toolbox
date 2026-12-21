@@ -32,7 +32,6 @@ from qnt.data.secgov_indicators import (
     _USD,
     _currency,
     _foreign_annual_days,
-    _period_key,
     _without_segment,
 )
 from qnt.data.stocks import get_stocks_type_by_data_name, load_list
@@ -928,8 +927,8 @@ def _balance_day_facts(reports_by_name: dict[str, list[SecFact]]) -> dict[str, l
                 fact
                 for fact in facts
                 if (day := balance_days.get(fact["report_id"])) is None
-                or (period if isinstance(period := fact["period"], str) else _period_key(fact)[-1])
-                == day
+                or (period := fact["period"]) is not None
+                and (period if isinstance(period, str) else period[-1]) == day
             ]
             if fact_name in _BALANCE_FACTS
             else facts
@@ -1177,8 +1176,12 @@ def _iter_series(
         for fact_name in tag_names:
             named_reports = named_by_fact[fact_name]
             segment_reports = cik_reports[1]
+            earlier_reports = named_reports
             if GLOBAL_CUSTOM_LTM_US_GAAPS.get(fact_name) is _GET_LTM_AMORTIZATION:
                 segment_reports = raw_by_name.get(fact_name, [])
+                if currencies:
+                    segment_reports = _in_report_currency(segment_reports, currencies)
+                earlier_reports = segment_reports
 
             def by_segments(
                 fact_name: str = fact_name,
@@ -1194,7 +1197,7 @@ def _iter_series(
                     build_instant_strategy,
                 )
 
-            series = _point_in_time_series(fact_name, year_to_date, named_reports, by_segments)
+            series = _point_in_time_series(fact_name, year_to_date, earlier_reports, by_segments)
             if resets.get(fact_name):
                 series = dict(sorted({**series, **resets[fact_name]}.items()))
             foreign_days = _foreign_annual_days(named_reports)
@@ -2094,7 +2097,7 @@ def build_market_capitalization(fundamental_facts: xr.DataArray) -> xr.DataArray
 
 
 def build_ev_divide_by_ebitda(fundamental_facts: xr.DataArray) -> xr.DataArray:
-    ebitda_simple = build_ebitda_simple(fundamental_facts)
+    ebitda_simple = build_ebitda_simple(fundamental_facts).ffill("time")
     ev = build_ev(fundamental_facts)
 
     return _finite_ratio(ev, ebitda_simple)

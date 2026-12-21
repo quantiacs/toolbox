@@ -204,6 +204,18 @@ def _ltm_annual_facts(fact_data: list[SecFact]) -> list[SecFact]:
     return [fact for fact in fact_data if fact["report_type"] in _LTM_ANNUAL_REPORT_TYPES]
 
 
+def _first_value_of_the_first_period(facts: Iterable[SecFact]) -> float | None:
+    period: list[str] | None = None
+    for fact in facts:
+        if period is None:
+            period = _period_key(fact)
+        elif _period_key(fact) != period:
+            break
+        if fact["value"] is not None:
+            return fact["value"]
+    return None
+
+
 _REPORT_TYPE = operator.itemgetter("report_type")
 _FOREIGN_ANNUAL_REPORT_TYPE_SET = frozenset(_FOREIGN_ANNUAL_REPORT_TYPES)
 
@@ -258,12 +270,12 @@ def _without_segment(facts: Iterable[SecFact]) -> list[SecFact]:
     return [f for f in itertools.filterfalse(_SEGMENT_OF, facts) if f.get("segment") is None]
 
 
-def _year_to_date_facts(facts: Iterable[SecFact]) -> list[SecFact]:
+def _year_to_date_facts(facts: Iterable[SecFact], with_value: bool = True) -> list[SecFact]:
     usable = [
         fact
         for fact in facts
         if fact.get("segment") is None
-        and fact["value"] is not None
+        and (fact["value"] is not None) == with_value
         and fact["period_length"] is not None
         and isinstance(fact["period"], list)
         and fact["report_type"] in _YEAR_TO_DATE_REPORT_TYPES
@@ -486,11 +498,18 @@ class IndicatorUtils:
         )
 
     @staticmethod
-    def _merge_series(annuals: SeriesDict, quarters: list[Point]) -> list[Point]:
+    def _merge_series(
+        annuals: SeriesDict,
+        quarters: list[Point],
+        days_without_quarter: Collection[dt.datetime] = frozenset(),
+    ) -> list[Point]:
         annual_points = {_parse_day(date_str): val for date_str, val in annuals.items()}
-        merged: list[Point] = [
-            [annual_points[q[1]], q[1]] if q[1] in annual_points else q for q in quarters
-        ]
+        replacing = {
+            day: val
+            for day, val in annual_points.items()
+            if day in days_without_quarter or (val is not None and not math.isnan(val))
+        }
+        merged: list[Point] = [[replacing[q[1]], q[1]] if q[1] in replacing else q for q in quarters]
         quarter_dates = {q[1] for q in quarters}
         merged.extend(
             [val, day] for day, val in annual_points.items() if day not in quarter_dates
@@ -504,7 +523,12 @@ class IndicatorUtils:
         foreign_days: Collection[dt.date] = frozenset(),
     ) -> list[Point]:
         annualized_data = _annualize_quarters(quarter_all)
-        merged_data = IndicatorUtils._merge_series(annual_all, annualized_data)
+        days_without_quarter = {
+            _parse_day(day) for value, day in quarter_all if value is None or math.isnan(value)
+        }
+        merged_data = IndicatorUtils._merge_series(
+            annual_all, annualized_data, days_without_quarter
+        )
         return IndicatorUtils._fill_series_gaps(
             merged_data, IndicatorUtils.BORDER_MAX_GAP_DAYS, foreign_days
         )
@@ -551,6 +575,8 @@ class IndicatorUtils:
 
             report_date = _parse_day(g[0]).date().isoformat()
             facts_in_report_sorted = _most_precise_per_period(filtered_facts_in_report)
+            if not facts_in_report_sorted:
+                continue
 
             current = facts_in_report_sorted[-1]
 
@@ -613,7 +639,14 @@ class IndicatorUtils:
         last_end: dt.datetime | None = None
         earlier: list[SecFact] = []
         earlier_ends: list[dt.datetime] = []
-        for (day, *_), group in itertools.groupby(_year_to_date_facts(all_facts), _report_key):
+        all_facts = list(all_facts)
+        ends_without_value: dict[PeriodKey, dt.datetime] = {}
+        for fact in _year_to_date_facts(all_facts, with_value=False):
+            key = _report_key(fact)
+            moment = _period_end(fact)
+            ends_without_value[key] = max(ends_without_value.get(key, moment), moment)
+        for key, group in itertools.groupby(_year_to_date_facts(all_facts), _report_key):
+            day = key[0]
             report = _most_precise_per_period(list(group))
             ends = [_period_end(fact) for fact in report]
             earlier.extend(report)
@@ -624,9 +657,12 @@ class IndicatorUtils:
                 if _within(_length(fact), _YEAR_DAYS)
             )
             end = max(ends)
-            if last_end is not None and end < last_end:
+            newest = max(end, ends_without_value.get(key, end))
+            if last_end is not None and newest < last_end:
                 continue
-            last_end = end
+            last_end = newest
+            if newest > end:
+                continue
             year_facts = [
                 fact
                 for fact, moment in zip(report, ends, strict=True)
@@ -797,7 +833,7 @@ class PeriodIndicatorBuilder(IndicatorBuilder):
             and f.get("segment") is None
         ]
         groups = itertools.groupby(annual, self.group_key)
-        return {key: next(group)["value"] for key, group in groups}
+        return {key: _first_value_of_the_first_period(group) for key, group in groups}
 
     def _get_quarters_dict(self, fact_data: list[SecFact]) -> SeriesDict:
         q_values = self._build_series_qf(fact_data)
@@ -813,10 +849,20 @@ class PeriodIndicatorBuilder(IndicatorBuilder):
             quarters: list[tuple[SecFact, float]] = []
             years: list[tuple[SecFact, float]] = []
 
+            quarter_without_value: dt.datetime | None = None
+            year_without_value: dt.datetime | None = None
+
             for fact in IndicatorUtils.get_restored_by_segment(list(group)):
                 value = fact["value"]
                 length = fact["period_length"]
                 if value is None:
+                    if length is None or fact["report_type"] not in _QF_REPORT_TYPES:
+                        continue
+                    end = _period_end(fact)
+                    if _within(length, _QUARTER_DAYS):
+                        quarter_without_value = max(quarter_without_value or end, end)
+                    elif _within(length, _YEAR_DAYS):
+                        year_without_value = max(year_without_value or end, end)
                     continue
                 history_entries.append((_period(fact), value))
                 if length is None or fact["report_type"] not in _QF_REPORT_TYPES:
@@ -825,6 +871,11 @@ class PeriodIndicatorBuilder(IndicatorBuilder):
                     quarters.append((fact, value))
                 elif _within(length, _YEAR_DAYS):
                     years.append((fact, value))
+
+            if quarter_without_value is not None:
+                quarters = [q for q in quarters if _period_end(q[0]) >= quarter_without_value]
+            if year_without_value is not None:
+                years = [y for y in years if _period_end(y[0]) >= year_without_value]
 
             point_value: float
             if years:

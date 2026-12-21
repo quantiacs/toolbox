@@ -4081,3 +4081,218 @@ def test_hold_of_a_foreign_annual_point_ends_at_the_next_annual_report(
     result = sf.load_indicators_for(make_market(times, ["AAA"]), ["shares", "net_income"])
     assert_cell(result, "AAA", "shares", expected)
     assert_cell(result, "AAA", "net_income", expected)
+
+
+def test_ltm_annual_value_without_a_number_keeps_the_quarter_sum() -> None:
+    quarters = [q(0, 8.0), q(90, 1.0), q(180, 4.0), q(270, 2.0)]
+    assert ltm(quarters, {iso(270): None}) == [(15.0, at(270)), (0, at(650))]
+    assert ltm(quarters, {iso(270): NAN}) == [(15.0, at(270)), (0, at(650))]
+
+
+def test_annual_dict_takes_the_first_year_with_a_value_in_a_report() -> None:
+    facts = [
+        period_fact(FACT_X, "2020-01-01", "2020-12-31", cast("float", None), "10-K", "2021-02-15"),
+        period_fact(FACT_Y, "2020-01-01", "2020-12-31", 40.0, "10-K", "2021-02-15"),
+    ]
+    builder = PeriodIndicatorBuilder("x", [FACT_X, FACT_Y], True, "ltm")
+    assert builder.build_ltm_annual_dict(facts) == {"2021-02-15": 40.0}
+
+
+@pytest.mark.parametrize("unit", ["iso4217:EUR", "iso4217:USD"])
+def test_amortization_point_does_not_depend_on_the_later_reports(unit: str) -> None:
+    tag = "us-gaap:DepreciationAndAmortization"
+
+    def report(year: int, amortization: float, amortization_unit: str) -> list[SecFact]:
+        day = f"{year + 1}-02-15"
+        facts = [
+            sec_fact(TOTAL_ASSETS, f"{year}-12-31", None, 1000.0, "10-K", day, day),
+            period_fact(tag, f"{year}-01-01", f"{year}-12-31", amortization, "10-K", day),
+            period_fact(REVENUES, f"{year}-01-01", f"{year}-12-31", 5.0, "10-K", day),
+        ]
+        for fact, fact_unit in zip(facts, ["iso4217:USD", amortization_unit, "iso4217:EUR"]):
+            fact["unit"] = fact_unit
+        return facts
+
+    def series(facts: list[SecFact]) -> SeriesDict:
+        found = sf._iter_series(
+            [("c1", facts)],
+            [tag],
+            [],
+            {"c1": ["A"]},
+            "ltm",
+            IndicatorUtils.build_ltm_with_remove_gaps,
+            IndicatorUtils.build_series_fill_gaps,
+        )
+        return next(points for _, field, points in found if field == tag)
+
+    first = report(2018, 77.0, unit)
+    early = series(first)
+    full = series([*first, *report(2019, 90.0, "iso4217:USD")])
+    assert early == ({"2019-02-15": 77.0} if unit == "iso4217:USD" else {})
+    assert {day: value for day, value in full.items() if day < "2020"} == early
+    assert full["2020-02-15"] == 90.0
+
+
+@pytest.mark.parametrize("periods", ["af", "ltm"])
+def test_annual_dict_does_not_take_the_previous_year_for_a_year_without_a_value(
+    periods: str,
+) -> None:
+    facts = [
+        period_fact(FACT_X, "2020-01-01", "2020-12-31", cast("float", None), "10-K", "2021-02-15"),
+        period_fact(FACT_X, "2019-01-01", "2019-12-31", 33.0, "10-K", "2021-02-15"),
+    ]
+    builder = PeriodIndicatorBuilder("x", [FACT_X], True, periods)
+    facts.sort(key=builder.sort_key, reverse=True)
+    build = builder.build_annual_dict if periods == "af" else builder.build_ltm_annual_dict
+    assert build(facts) == {"2021-02-15": None}
+
+
+@pytest.mark.parametrize("segment", [None, [{"dimension": "us-gaap:StatementBusinessSegmentsAxis", "value": "A"}]])
+def test_balance_fact_without_a_period_is_skipped(
+    monkeypatch: pytest.MonkeyPatch, segment: object
+) -> None:
+    tag = "us-gaap:Liabilities"
+    reports = [
+        sec_fact(TOTAL_ASSETS, "2020-03-31", None, 1000.0, "10-Q", "2020-05-08"),
+        sec_fact(tag, "2020-03-31", None, 600.0, "10-Q", "2020-05-08"),
+        sec_fact(tag, None, None, 5.0, "10-Q", "2020-05-08", "r1", segment),
+    ]
+    patch_fundamental_loaders(monkeypatch, [asset("AAA", "c1")], [("c1", reports)])
+    result = sf.load_indicators_for(make_market(["2020-05-11"], ["AAA"]), ["liabilities"])
+    assert_cell(result, "AAA", "liabilities", [600.0])
+
+
+def test_amortization_report_with_segment_facts_without_values_is_as_one_without_a_value() -> None:
+    def later(segment: object) -> SecFact:
+        return sec_fact(
+            DEP, ["2020-01-01", "2020-03-31"], 90, None, "10-Q", "2020-05-10", "r2", segment
+        )
+
+    year = dep(["2019-01-01", "2019-12-31"], 364, 100.0, "10-K", "2020-02-20")
+    segments = [[{"dimension": "us-gaap:StatementBusinessSegmentsAxis", "value": name}] for name in "AB"]
+    by_segment = [year, *map(later, segments)]
+    assert IndicatorUtils.get_ltm_amortization(DEP, by_segment[1:]) == {}
+    assert_series(
+        IndicatorUtils.get_ltm_amortization(DEP, by_segment),
+        IndicatorUtils.get_ltm_amortization(DEP, [year, later(None)]),
+    )
+
+
+def test_ev_divide_by_ebitda_follows_the_price_between_the_reports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    day = "2021-02-19"
+    reports = [
+        sec_fact(TOTAL_ASSETS, "2020-12-31", None, 1000.0, "10-K", day),
+        sec_fact(LONG_TERM_DEBT, "2020-12-31", None, 300.0, "10-K", day),
+        sec_fact(CASH_TAG, "2020-12-31", None, 100.0, "10-K", day),
+        sec_fact(SHARES_TAG, day, None, 10.0, "10-K", day),
+        period_fact(OPERATING_INCOME, "2020-01-01", "2020-12-31", 90.0, "10-K", day),
+        period_fact(
+            "us-gaap:DepreciationAndAmortization", "2020-01-01", "2020-12-31", 30.0, "10-K", day
+        ),
+    ]
+    for fact in reports:
+        fact["report_id"] = "r1"
+    patch_fundamental_loaders(monkeypatch, [asset("AAA", "c1")], [("c1", reports)])
+    market = priced_market(["2021-02-22", "2021-02-23", "2021-02-24"], ["AAA"])
+    result = sf.load_indicators_for(market, ["ev", "ebitda_simple", "ev_divide_by_ebitda"])
+    assert_cell(result, "AAA", "ev", [1200.0, 1210.0, 1220.0])
+    assert_cell(result, "AAA", "ebitda_simple", [120.0, 120.0, 120.0])
+    np.testing.assert_allclose(
+        cell(result, "AAA", "ev_divide_by_ebitda"), [1200 / 120, 1210 / 120, 1220 / 120]
+    )
+
+
+def revenue_year(year: int, value: float | None, report_type: str, report_date: str) -> SecFact:
+    return period_fact(
+        REVENUES, f"{year}-01-01", f"{year}-12-31", cast("float", value), report_type, report_date
+    )
+
+
+def revenue_quarter(year: int, value: float | None, report_date: str) -> SecFact:
+    return period_fact(
+        REVENUES, f"{year}-01-01", f"{year}-03-31", cast("float", value), "10-Q", report_date
+    )
+
+
+def test_ltm_from_year_to_date_gives_no_point_for_a_year_without_a_value() -> None:
+    facts = [
+        revenue_year(2020, None, "10-K", "2021-02-15"),
+        revenue_year(2019, 33.0, "10-K", "2021-02-15"),
+    ]
+    assert IndicatorUtils.get_ltm_from_year_to_date(facts, fill_gaps=False) == {}
+
+
+def test_ltm_from_year_to_date_gives_no_point_for_a_quarter_without_a_value() -> None:
+    facts = [
+        revenue_year(2018, 30.0, "10-K", "2019-02-20"),
+        revenue_quarter(2019, 20.0, "2019-05-08"),
+        revenue_quarter(2018, 15.0, "2019-05-08"),
+        revenue_quarter(2020, None, "2020-05-08"),
+        revenue_quarter(2019, 20.0, "2020-05-08"),
+    ]
+    assert IndicatorUtils.get_ltm_from_year_to_date(facts, fill_gaps=False) == {
+        "2019-02-20": 30.0,
+        "2019-05-08": 35.0,
+    }
+
+
+def test_amendment_of_an_older_year_after_a_year_without_a_value_gives_no_point() -> None:
+    facts = [
+        revenue_year(2020, None, "10-K", "2021-02-15"),
+        revenue_year(2019, 33.0, "10-K", "2021-02-15"),
+        revenue_year(2019, 34.0, "10-K/A", "2021-03-01"),
+    ]
+    assert IndicatorUtils.get_ltm_from_year_to_date(facts, fill_gaps=False) == {}
+
+
+def test_revenue_of_another_tag_is_taken_for_a_year_without_a_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other = "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax"
+    day = "2021-02-15"
+    reports = [
+        revenue_year(2020, None, "10-K", day),
+        revenue_year(2019, 33.0, "10-K", day),
+        period_fact(other, "2020-01-01", "2020-12-31", 50.0, "10-K", day),
+        period_fact(other, "2019-01-01", "2019-12-31", 40.0, "10-K", day),
+    ]
+    patch_fundamental_loaders(monkeypatch, [asset("AAA", "c1")], [("c1", reports)])
+    result = sf.load_indicators_for(make_market(["2021-02-16"], ["AAA"]), ["total_revenue"])
+    assert_cell(result, "AAA", "total_revenue", [50.0])
+
+
+def test_previous_year_of_a_report_is_not_the_year_without_a_value_after_the_quarters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reports = [
+        period_fact(REVENUES, "2020-01-01", "2020-03-31", 10.0, "10-Q", "2020-05-08"),
+        period_fact(REVENUES, "2020-04-01", "2020-06-30", 11.0, "10-Q", "2020-08-07"),
+        period_fact(REVENUES, "2020-07-01", "2020-09-30", 12.0, "10-Q", "2020-11-06"),
+        revenue_year(2020, None, "10-K", "2021-02-15"),
+        revenue_year(2019, 33.0, "10-K", "2021-02-15"),
+    ]
+    patch_fundamental_loaders(monkeypatch, [asset("AAA", "c1")], [("c1", reports)])
+    result = sf.load_indicators_for(make_market(["2021-02-16"], ["AAA"]), ["total_revenue"])
+    assert_cell(result, "AAA", "total_revenue", [np.nan])
+
+
+def test_quarter_series_gives_no_value_for_a_year_without_a_value() -> None:
+    facts = [
+        revenue_year(2020, None, "10-K", "2021-02-15"),
+        revenue_year(2019, 33.0, "10-K", "2021-02-15"),
+    ]
+    points = PeriodIndicatorBuilder("f", [REVENUES], True, "qf").build_quarter_points(facts)
+    assert [day for _, day in points] == ["2021-02-15"]
+    assert np.isnan(points[0][0])
+
+
+def test_quarter_series_gives_no_value_for_a_quarter_without_a_value() -> None:
+    facts = [
+        revenue_quarter(2020, None, "2020-05-08"),
+        revenue_quarter(2019, 20.0, "2020-05-08"),
+    ]
+    points = PeriodIndicatorBuilder("f", [REVENUES], True, "qf").build_quarter_points(facts)
+    assert [day for _, day in points] == ["2020-05-08"]
+    assert np.isnan(points[0][0])
