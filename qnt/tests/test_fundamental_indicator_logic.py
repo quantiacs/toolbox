@@ -4296,3 +4296,41 @@ def test_quarter_series_gives_no_value_for_a_quarter_without_a_value() -> None:
     points = PeriodIndicatorBuilder("f", [REVENUES], True, "qf").build_quarter_points(facts)
     assert [day for _, day in points] == ["2020-05-08"]
     assert np.isnan(points[0][0])
+
+
+@pytest.mark.parametrize(
+    "without_period",
+    [
+        sec_fact(REVENUES, None, 364, 77.0, "10-K", "2020-02-20", "k1"),
+        sec_fact(REVENUES, None, None, 77.0, "10-K", "2020-02-20", "k1"),
+        sec_fact("us-gaap:Assets", None, None, 77.0, "10-K", "2020-02-20", "k1"),
+        sec_fact("us-gaap:Assets", None, None, 77.0, "10-Q", "2020-06-01", "q2"),
+    ],
+)
+def test_load_indicators_skips_a_fact_without_a_period(
+    monkeypatch: pytest.MonkeyPatch, without_period: SecFact
+) -> None:
+    facts = [
+        sec_fact(REVENUES, ["2019-01-01", "2019-12-31"], 364, 400.0, "10-K", "2020-02-20", "k1"),
+        sec_fact("us-gaap:Assets", "2019-12-31", None, 1000.0, "10-K", "2020-02-20", "k1"),
+        sec_fact("us-gaap:Assets", "2020-03-31", None, 1100.0, "10-Q", "2020-05-11", "q1"),
+    ]
+
+    def serve(extra: list[SecFact]) -> xr.DataArray:
+        def fake_facts(
+            ciks: object, fact_names: object, **kwargs: object
+        ) -> Iterator[tuple[str, list[SecFact]]]:
+            yield ("c1", [fact.copy() for fact in facts + extra])
+
+        monkeypatch.setattr(si, "load_facts", fake_facts)
+        times = pd.DatetimeIndex(["2020-02-21", "2020-05-12", "2020-06-02"]).values
+        time_coord = xr.DataArray(times, dims="time", coords={"time": times})
+        result = si.load_indicators(
+            [asset("AAA", "c1")], time_coord, ["total_revenue", "assets"]
+        )
+        assert result is not None
+        return result
+
+    expected = serve([])
+    assert expected.sel(field="assets").values.ravel().tolist() == [1000.0, 1100.0, 1100.0]
+    xr.testing.assert_identical(serve([without_period]), expected)

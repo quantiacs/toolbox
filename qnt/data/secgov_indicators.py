@@ -1279,7 +1279,8 @@ def _build_cik_indicators(
 ) -> dict[str, SeriesDict]:
     facts_by_name: dict[str, list[SecFact]] = {}
     for fact in facts_for_cik:
-        facts_by_name.setdefault(fact["fact_name"], []).append(fact)
+        if fact["period"] is not None:
+            facts_by_name.setdefault(fact["fact_name"], []).append(fact)
 
     def facts_of(builder: "IndicatorBuilder") -> list[SecFact]:
         return [
