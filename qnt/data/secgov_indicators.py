@@ -563,7 +563,9 @@ class IndicatorUtils:
 
     @staticmethod
     def get_ltm_amortization(fact_name: str, all_facts: Iterable[SecFact]) -> SeriesDict:
-        facts = IndicatorUtils.get_filtered(all_facts, [fact_name])
+        facts = sorted(
+            IndicatorUtils.get_filtered(all_facts, [fact_name]), key=lambda f: f["report_date"]
+        )
         groups = itertools.groupby(facts, lambda f: f["report_date"])
 
         result: list[tuple[float | None, str]] = []

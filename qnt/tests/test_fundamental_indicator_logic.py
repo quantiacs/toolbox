@@ -4414,3 +4414,77 @@ def test_builder_takes_a_tag_absent_from_the_facts_as_one_without_values(
         market, ["own"], indicators_builders={"own": {"facts": facts, "build": build}}
     )
     assert_cell(own, "AAA", "own", [expected])
+
+
+def _amortization_reports_with_a_later_year() -> list[list[SecFact]]:
+    return [
+        [dep(["2018-01-01", "2018-12-31"], 364, 90.0, "10-K", "2019-02-20")],
+        [
+            dep(["2018-01-01", "2018-03-31"], 89, 20.0, "10-Q", "2019-05-10"),
+            dep(["2019-01-01", "2019-03-31"], 89, 30.0, "10-Q", "2019-05-10"),
+        ],
+        [
+            dep(["2018-01-01", "2018-06-30"], 180, 45.0, "10-Q", "2019-08-08"),
+            dep(["2019-01-01", "2019-06-30"], 180, 55.0, "10-Q", "2019-08-08"),
+        ],
+        [dep(["2019-01-01", "2019-12-31"], 364, 100.0, "10-K", "2020-02-20")],
+        [
+            dep(["2019-01-01", "2019-03-31"], 89, 30.0, "10-Q", "2020-05-10"),
+            dep(["2020-01-01", "2020-03-31"], 90, 33.0, "10-Q", "2020-05-10"),
+        ],
+    ]
+
+
+def _in_order(reports: list[list[SecFact]], order: str) -> list[SecFact]:
+    facts = [fact for report in reports for fact in report]
+    if order == "later year first":
+        return [fact for position in (0, 3, 1, 2, 4) for fact in reports[position]]
+    if order == "reversed":
+        return facts[::-1]
+    if order == "by period end":
+        return sorted(facts, key=lambda fact: (fact["period"][1], fact["report_date"]))
+    return facts
+
+
+_FACT_ORDERS = ["by report day", "later year first", "reversed", "by period end"]
+
+
+@pytest.mark.parametrize("order", _FACT_ORDERS)
+def test_amortization_of_a_day_does_not_depend_on_the_order_of_the_facts(order: str) -> None:
+    facts = _in_order(_amortization_reports_with_a_later_year(), order)
+    expected: SeriesDict = {
+        "2019-02-20": 90.0,
+        "2019-05-10": 90.0 + 30.0 - 20.0,
+        "2019-08-08": 90.0 + 55.0 - 45.0,
+        "2020-02-20": 100.0,
+        "2020-05-10": 100.0 + 33.0 - 30.0,
+    }
+    assert_series(IndicatorUtils.get_ltm_amortization(DEP, facts), expected)
+
+
+@pytest.mark.parametrize("order", _FACT_ORDERS[1:])
+@pytest.mark.parametrize("time_period", ["ltm", "qf", "af"])
+@pytest.mark.parametrize("segmented", [False, True])
+def test_computed_amortization_does_not_depend_on_the_order_of_the_facts(
+    monkeypatch: pytest.MonkeyPatch, order: str, time_period: str, segmented: bool
+) -> None:
+    reports = _amortization_reports_with_a_later_year()
+    if segmented:
+        reports = [
+            [
+                {**fact, "value": fact["value"] * share, "segment": segment}
+                for fact in report
+                for share, segment in ((0.5, "a"), (0.5, "b"))
+            ]
+            for report in reports
+        ]
+    market = make_market(
+        ["2019-03-01", "2019-05-15", "2019-08-15", "2020-03-01", "2020-05-15"], ["AAA"]
+    )
+
+    def computed(facts: list[SecFact]) -> xr.DataArray:
+        patch_fundamental_loaders(monkeypatch, [asset("AAA", "c1")], [("c1", facts)])
+        return sf.get_computed_facts(market, ["ind"], time_period, identity_builder([DEP]))
+
+    by_report_day = computed(_in_order(reports, "by report day"))
+    xr.testing.assert_identical(computed(_in_order(reports, order)), by_report_day)
