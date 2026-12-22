@@ -1747,12 +1747,19 @@ def _not_negative(values: _Values) -> _Values:
     return np.clip(values, 0, None)
 
 
+def _fact_or_nan(fundamental_facts: xr.DataArray, fact_name: str) -> xr.DataArray:
+    if fact_name in fundamental_facts.coords["field"].values:
+        return fundamental_facts.sel(field=fact_name)
+    first = fundamental_facts.isel(field=0)
+    return xr.full_like(first, np.nan, dtype=np.float64).assign_coords(field=fact_name)
+
+
 def build_debt(fundamental_facts: xr.DataArray) -> xr.DataArray:
     """Borrowings and finance leases, without the operating leases."""
     template = fundamental_facts.sel(field="us-gaap:ShortTermBorrowings").drop_vars("field")
 
     def reported(metric: str) -> _Values:
-        return np.asarray(fundamental_facts.sel(field=metric).values)
+        return np.asarray(_fact_or_nan(fundamental_facts, metric).values)
 
     def filled(metric: str) -> _Values:
         values = reported(metric)
@@ -1984,11 +1991,11 @@ def build_depreciation_and_amortization(fundamental_facts: xr.DataArray) -> xr.D
         _largest(
             depreciation_and_amortization,
             depreciation_depletion_and_amortization,
-            fundamental_facts.sel(field=_OTHER_DEPRECIATION),
+            _fact_or_nan(fundamental_facts, _OTHER_DEPRECIATION),
         ),
         _largest(
             depreciation + amortization_of_intangible_assets.fillna(0),
-            fundamental_facts.sel(field=_DEPRECIATION_NONPRODUCTION)
+            _fact_or_nan(fundamental_facts, _DEPRECIATION_NONPRODUCTION)
             + amortization_of_intangible_assets.fillna(0),
         ),
         restored_value,

@@ -4334,3 +4334,83 @@ def test_load_indicators_skips_a_fact_without_a_period(
     expected = serve([])
     assert expected.sel(field="assets").values.ravel().tolist() == [1000.0, 1100.0, 1100.0]
     xr.testing.assert_identical(serve([without_period]), expected)
+
+
+_DEBT_TAGS_WITHOUT_THE_LATER_ONES = [
+    "us-gaap:LongTermDebtAndCapitalLeaseObligations",
+    "us-gaap:LongTermDebtAndCapitalLeaseObligationsCurrent",
+    "us-gaap:LongTermDebtCurrent",
+    "us-gaap:LongTermDebtNoncurrent",
+    "us-gaap:CapitalLeaseObligationsCurrent",
+    "us-gaap:CapitalLeaseObligationsNoncurrent",
+    "us-gaap:FinanceLeaseLiabilityCurrent",
+    "us-gaap:FinanceLeaseLiabilityNoncurrent",
+    "us-gaap:OperatingLeaseLiabilityCurrent",
+    "us-gaap:OperatingLeaseLiabilityNoncurrent",
+    "us-gaap:ShortTermBorrowings",
+    "us-gaap:CommercialPaper",
+]
+_AMORTIZATION_TAGS_WITHOUT_THE_LATER_ONES = [
+    "us-gaap:DepreciationAndAmortization",
+    "us-gaap:DepreciationAmortizationAndAccretionNet",
+    "us-gaap:DepreciationDepletionAndAmortization",
+    "us-gaap:Depreciation",
+    "us-gaap:AmortizationOfIntangibleAssets",
+]
+
+
+@pytest.mark.parametrize(
+    ("standard", "facts", "build", "reports", "expected"),
+    [
+        (
+            "debt",
+            _DEBT_TAGS_WITHOUT_THE_LATER_ONES,
+            sf.build_debt,
+            [
+                sec_fact("us-gaap:LongTermDebtNoncurrent", "2019-12-31", None, 70.0, "10-K", "2020-02-20"),
+                sec_fact("us-gaap:ShortTermBorrowings", "2019-12-31", None, 30.0, "10-K", "2020-02-20"),
+            ],
+            100.0,
+        ),
+        (
+            "net_debt",
+            [*_DEBT_TAGS_WITHOUT_THE_LATER_ONES, *sf.FACT_GROUPS["cash_equivalents"]],
+            sf.build_net_debt,
+            [
+                sec_fact("us-gaap:LongTermDebtNoncurrent", "2019-12-31", None, 70.0, "10-K", "2020-02-20"),
+            ],
+            70.0,
+        ),
+        (
+            "depreciation_and_amortization",
+            _AMORTIZATION_TAGS_WITHOUT_THE_LATER_ONES,
+            sf.build_depreciation_and_amortization,
+            [
+                sec_fact(
+                    "us-gaap:DepreciationAndAmortization",
+                    ["2019-01-01", "2019-12-31"],
+                    364,
+                    50.0,
+                    "10-K",
+                    "2020-02-20",
+                ),
+            ],
+            50.0,
+        ),
+    ],
+)
+def test_builder_takes_a_tag_absent_from_the_facts_as_one_without_values(
+    monkeypatch: pytest.MonkeyPatch,
+    standard: str,
+    facts: list[str],
+    build: Callable[[xr.DataArray], xr.DataArray],
+    reports: list[SecFact],
+    expected: float,
+) -> None:
+    patch_fundamental_loaders(monkeypatch, [asset("AAA", "c1")], [("c1", reports)])
+    market = make_market(["2020-02-21"], ["AAA"])
+    assert_cell(sf.load_indicators_for(market, [standard]), "AAA", standard, [expected])
+    own = sf.load_indicators_for(
+        market, ["own"], indicators_builders={"own": {"facts": facts, "build": build}}
+    )
+    assert_cell(own, "AAA", "own", [expected])
