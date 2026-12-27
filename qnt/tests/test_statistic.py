@@ -74,6 +74,20 @@ def load_data_and_create_data_array(filename, dims, transpose_order):
 
 class TestBaseStatistic(unittest.TestCase):
 
+    def test_underwater_uses_time_dimension(self):
+        equity = xr.DataArray([[100, 90, 80, 100, 102], [50] * 5], dims=['asset', 'time'])
+        expected = xr.DataArray([[0, -0.1, -0.2, 0, 0], [0] * 5], dims=equity.dims)
+
+        xr.testing.assert_allclose(qnstats.calc_underwater(equity), expected)
+        xr.testing.assert_allclose(qnstats.calc_underwater(equity.T), expected.T)
+
+    def test_max_drawdown_uses_time_dimension(self):
+        underwater = xr.DataArray([[0, -0.1, -0.2, 0, 0], [0] * 5], dims=['asset', 'time'])
+        expected = xr.DataArray([[0, -0.1, -0.2, -0.2, -0.2], [0] * 5], dims=underwater.dims)
+
+        xr.testing.assert_allclose(qnstats.calc_max_drawdown(underwater), expected)
+        xr.testing.assert_allclose(qnstats.calc_max_drawdown(underwater.T), expected.T)
+
     def test_relative_return_border_case_per_asset(self):
         dir = os.path.abspath(os.curdir)
 
