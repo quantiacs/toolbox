@@ -417,7 +417,7 @@ def calc_underwater(equity: xr.DataArray) -> xr.DataArray:
     :param equity: daily portfolio equity
     :return: daily underwater
     """
-    mx = equity.rolling({ds.TIME: len(equity)}, min_periods=1).max()
+    mx = equity.rolling({ds.TIME: equity.sizes[ds.TIME]}, min_periods=1).max()
     return equity / mx - 1
 
 
@@ -426,7 +426,7 @@ def calc_max_drawdown(underwater: xr.DataArray) -> xr.DataArray:
     :param underwater: daily underwater
     :return: daily maximum drawdown
     """
-    return (underwater).rolling({ds.TIME: len(underwater)}, min_periods=1).min()
+    return underwater.rolling({ds.TIME: underwater.sizes[ds.TIME]}, min_periods=1).min()
 
 
 def calc_sharpe_ratio_annualized(relative_return: xr.DataArray, max_periods: int | None = None, min_periods: int = 2, points_per_year: int | None = None,
