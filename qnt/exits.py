@@ -3,7 +3,7 @@ import xarray as xr
 
 
 # Update open price when position is changed
-def update_open_price(data, weights, state):
+def update_open_price(data: xr.DataArray, weights: xr.DataArray, state: dict[str, xr.DataArray]) -> xr.DataArray:
     last_open = data.isel(time=-1).sel(field='open')
     curr_pos = weights.isel(time=-1)
     prev_pos = weights.isel(time=-2)
@@ -15,7 +15,7 @@ def update_open_price(data, weights, state):
 
 
 # ATR-based take profit for long positions
-def take_profit_long_atr(data, weights, open_price, last_atr, atr_amount):
+def take_profit_long_atr(data: xr.DataArray, weights: xr.DataArray, open_price: xr.DataArray, last_atr: xr.DataArray, atr_amount: float) -> xr.DataArray:
     curr_pos = weights.isel(time=-1)
     last_close = data.isel(time=-1).sel(field='close')
     stop_condition = xr.where(curr_pos > 0, last_close < open_price + atr_amount * last_atr, 1)
@@ -24,7 +24,7 @@ def take_profit_long_atr(data, weights, open_price, last_atr, atr_amount):
 
 
 # ATR-based take profit for short positions
-def take_profit_short_atr(data, weights, open_price, last_atr, atr_amount):
+def take_profit_short_atr(data: xr.DataArray, weights: xr.DataArray, open_price: xr.DataArray, last_atr: xr.DataArray, atr_amount: float) -> xr.DataArray:
     curr_pos = weights.isel(time=-1)
     last_close = data.isel(time=-1).sel(field='close')
     stop_condition = xr.where(curr_pos < 0, last_close > open_price - atr_amount * last_atr, 1)
@@ -33,7 +33,7 @@ def take_profit_short_atr(data, weights, open_price, last_atr, atr_amount):
 
 
 # ATR-based stop loss for long positions
-def stop_loss_long_atr(data, weights, open_price, last_atr, atr_amount):
+def stop_loss_long_atr(data: xr.DataArray, weights: xr.DataArray, open_price: xr.DataArray, last_atr: xr.DataArray, atr_amount: float) -> xr.DataArray:
     curr_pos = weights.isel(time=-1)
     last_close = data.isel(time=-1).sel(field='close')
     stop_condition = xr.where(curr_pos > 0, last_close > open_price - atr_amount * last_atr, 1)
@@ -42,7 +42,7 @@ def stop_loss_long_atr(data, weights, open_price, last_atr, atr_amount):
 
 
 # ATR-based stop loss for short positions
-def stop_loss_short_atr(data, weights, open_price, last_atr, atr_amount):
+def stop_loss_short_atr(data: xr.DataArray, weights: xr.DataArray, open_price: xr.DataArray, last_atr: xr.DataArray, atr_amount: float) -> xr.DataArray:
     curr_pos = weights.isel(time=-1)
     last_close = data.isel(time=-1).sel(field='close')
     stop_condition = xr.where(curr_pos < 0, last_close < open_price + atr_amount * last_atr, 1)
@@ -51,7 +51,7 @@ def stop_loss_short_atr(data, weights, open_price, last_atr, atr_amount):
 
 
 # Percentage-based take profit for long positions
-def take_profit_long_percentage(data, weights, open_price, percent):
+def take_profit_long_percentage(data: xr.DataArray, weights: xr.DataArray, open_price: xr.DataArray, percent: float) -> xr.DataArray:
     curr_pos = weights.isel(time=-1)
     last_close = data.isel(time=-1).sel(field='close')
     stop_condition = xr.where(curr_pos > 0, last_close < open_price * (1 + percent / 100), 1)
@@ -60,7 +60,7 @@ def take_profit_long_percentage(data, weights, open_price, percent):
 
 
 # Percentage-based take profit for short positions
-def take_profit_short_percentage(data, weights, open_price, percent):
+def take_profit_short_percentage(data: xr.DataArray, weights: xr.DataArray, open_price: xr.DataArray, percent: float) -> xr.DataArray:
     curr_pos = weights.isel(time=-1)
     last_close = data.isel(time=-1).sel(field='close')
     stop_condition = xr.where(curr_pos < 0, last_close > open_price * (1 - percent / 100), 1)
@@ -69,7 +69,7 @@ def take_profit_short_percentage(data, weights, open_price, percent):
 
 
 # Percentage-based stop loss for long positions
-def stop_loss_long_percentage(data, weights, open_price, percent):
+def stop_loss_long_percentage(data: xr.DataArray, weights: xr.DataArray, open_price: xr.DataArray, percent: float) -> xr.DataArray:
     curr_pos = weights.isel(time=-1)
     last_close = data.isel(time=-1).sel(field='close')
     stop_condition = xr.where(curr_pos > 0, last_close > open_price * (1 - percent / 100), 1)
@@ -78,7 +78,7 @@ def stop_loss_long_percentage(data, weights, open_price, percent):
 
 
 # Percentage-based stop loss for short positions
-def stop_loss_short_percentage(data, weights, open_price, percent):
+def stop_loss_short_percentage(data: xr.DataArray, weights: xr.DataArray, open_price: xr.DataArray, percent: float) -> xr.DataArray:
     curr_pos = weights.isel(time=-1)
     last_close = data.isel(time=-1).sel(field='close')
     stop_condition = xr.where(curr_pos < 0, last_close < open_price * (1 + percent / 100), 1)
@@ -87,7 +87,7 @@ def stop_loss_short_percentage(data, weights, open_price, percent):
 
 
 # Exit long positions after a certain period
-def max_hold_long(weights, state, max_period):
+def max_hold_long(weights: xr.DataArray, state: dict[str, xr.DataArray], max_period: float) -> xr.DataArray:
     curr_pos = weights.isel(time=-1)
     prev_pos = weights.isel(time=-2)
 
@@ -106,7 +106,7 @@ def max_hold_long(weights, state, max_period):
 
 
 # Exit short positions after a certain period
-def max_hold_short(weights, state, max_period):
+def max_hold_short(weights: xr.DataArray, state: dict[str, xr.DataArray], max_period: float) -> xr.DataArray:
     curr_pos = weights.isel(time=-1)
     prev_pos = weights.isel(time=-2)
 

@@ -60,7 +60,7 @@ def nd_xr_da_adapter(d1_function, nd_args: tp.Tuple[xr.DataArray], plain_args: t
 
 def nd_to_1d_universal_adapter(np_function, nd_args: NdTupleType, plain_args: tuple) -> NdType:
     if isinstance(nd_args[0], np.ndarray):
-        return nd_to_1d_np_adapter(nd_args, plain_args)
+        return nd_to_1d_np_adapter(np_function, nd_args, plain_args)
     if isinstance(nd_args[0], pd.DataFrame):
         return nd_to_1d_pd_df_adapter(np_function, nd_args, plain_args)
     if isinstance(nd_args[0], xr.DataArray):

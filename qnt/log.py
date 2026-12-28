@@ -18,12 +18,12 @@ def log_err(*args):
 
 
 class Settings(object):
-    def __init__(self, info=None, err=None, err2info=None):
+    def __init__(self, info: bool | None = None, err: bool | None = None, err2info: bool | None = None) -> None:
         self.info = info
         self.err = err
         self.err2info = err2info
 
-    def __enter__(self):
+    def __enter__(self) -> None:
         global info_enabled, err_enabled, err2info
         self.old_info = info_enabled
         self.old_err = err_enabled

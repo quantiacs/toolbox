@@ -50,14 +50,14 @@ def load_data(
     if raw is None or len(raw) < 1:
         fields = [f.OPEN, f.LOW, f.HIGH, f.CLOSE, f.VOL, f.OPEN_INTEREST, f.ROLL]
         arr = xr.DataArray(
-            [[[np.nan] * len(assets)]] * len(fields),
+            [[[np.nan]]] * len(fields),
             dims=[ds.FIELD, ds.TIME, ds.ASSET],
             coords={
                 ds.FIELD: fields,
                 ds.TIME: pd.DatetimeIndex([max_date]),
                 ds.ASSET: ['ignore']
             }
-        )[1:,1:]
+        )[:,1:,1:]
     else:
         arr = xr.open_dataarray(raw, cache=False, decode_times=True)
         arr = arr.compute()

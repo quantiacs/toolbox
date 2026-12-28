@@ -1,4 +1,5 @@
 from qnt.data.common import *
+import xarray as xr
 
 
 def major_load_list():
@@ -20,7 +21,7 @@ def major_load_data(
         tail: tp.Union[datetime.timedelta, float, int] = DEFAULT_TAIL,
         dims: tp.Tuple[str, str, str] = (ds.FIELD, ds.TIME, ds.ASSET),
         forward_order: bool = True,
-):
+) -> xr.DataArray:
     """
     Loads major indexes data
     :param min_date:

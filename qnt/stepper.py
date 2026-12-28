@@ -14,7 +14,7 @@ log_err("qnt.stepper is deprecated and will be removed. see qnt.backtester")
 class SimpleStrategy:
     init_data_length = 0 # optional - data length for init
 
-    def init(self, data):
+    def init(self, data: xr.DataArray | None) -> None:
         """
         optional
 
@@ -26,7 +26,7 @@ class SimpleStrategy:
         """
         pass
 
-    def step(self, data):
+    def step(self, data: xr.DataArray) -> xr.DataArray:
         """
         process one step of strategy test
 
@@ -37,7 +37,7 @@ class SimpleStrategy:
         :param portfolio: xarray with last portfolio ASSET -> fraction
         :return: xarray with next portfolio ticker -> fraction
         """
-        assets = data.sel[f.OPEN][0].dropna(ds.ASSET).coords[ds.ASSET]
+        assets = data.sel({ds.FIELD: f.OPEN})[0].dropna(ds.ASSET).coords[ds.ASSET]
         pct = 1./len(assets)
         return xr.DataArray(
             np.full([len(assets)], pct, dtype = np.float64),

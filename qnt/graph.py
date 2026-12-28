@@ -5,11 +5,11 @@ import logging
 import os
 
 
-def is_interact():
+def is_interact() -> bool:
     return 'NONINTERACT' not in os.environ
 
 
-def is_notebook():
+def is_notebook() -> bool:
     try:
         from IPython import get_ipython
         if 'IPKernelApp' not in get_ipython().config:

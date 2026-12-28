@@ -47,12 +47,17 @@ def covariance_np_1d(x: np.ndarray, y: np.ndarray, periods: int) -> np.ndarray:
             tail_x[idx] = x[i]
             tail_y[idx] = y[i]
             if not_nan_cnt >= periods:
-                mx = np.mean(tail_x)
-                vx = (tail_x - mx)
-                my = np.mean(tail_y)
-                vy = (tail_y - my)
-                cov = np.mean(vx * vy)
-                result[i] = cov
+                sum_x = 0.0
+                sum_y = 0.0
+                for k in range(periods):
+                    sum_x += tail_x[k]
+                    sum_y += tail_y[k]
+                mx = sum_x / periods
+                my = sum_y / periods
+                sum_xy = 0.0
+                for k in range(periods):
+                    sum_xy += (tail_x[k] - mx) * (tail_y[k] - my)
+                result[i] = sum_xy / periods
             not_nan_cnt += 1
     return result
 
@@ -69,13 +74,13 @@ def covariance(x: nda.NdType, y: nda.NdType, periods: int = 1) -> nda.NdType:
     return nda.nd_universal_adapter(covariance_np_1d, (x, y), (periods,))
 
 
-def beta(price_x, price_y, periods=252):
+def beta(price_x: nda.NdType, price_y: nda.NdType, periods: int = 252) -> nda.NdType:
     rx = roc(price_x, 1) / 100
     ry = roc(price_y, 1) / 100
     return covariance(rx, ry, periods) / variance(ry, periods)
 
 
-def correlation(price_x, price_y, periods=252):
+def correlation(price_x: nda.NdType, price_y: nda.NdType, periods: int = 252) -> nda.NdType:
     rx = roc(price_x, 1) / 100
     ry = roc(price_y, 1) / 100
     # print(rx)

@@ -48,7 +48,7 @@ def ADOSC(data: xr.DataArray, fastperiod: int = 3, slowperiod: int = 10) -> xr.D
                                 [fastperiod, slowperiod])
 
 
-def ADX(data: xr.DataArray, timeperiod: int = 14):
+def ADX(data: xr.DataArray, timeperiod: int = 14) -> xr.DataArray:
     """
     Average Directional Movement Index (Momentum Indicators)
     Inputs:
@@ -1194,7 +1194,7 @@ def MAMA(data: xr.DataArray, fastlimit: float = 0.5, slowlimit: float = 0.05) ->
                               'mama', ['mama', 'fama'])
 
 
-def MFI(data: xr.DataArray, timeperiod: int = 14):
+def MFI(data: xr.DataArray, timeperiod: int = 14) -> xr.DataArray:
     """
     Money Flow Index (Momentum Indicators)
     Inputs:
@@ -1207,7 +1207,7 @@ def MFI(data: xr.DataArray, timeperiod: int = 14):
     return multiple_series_call(talib.MFI, data, ds.TIME, ds.FIELD, [f.HIGH, f.LOW, f.CLOSE, f.VOL], [timeperiod])
 
 
-def MINUS_DI(data: xr.DataArray, timeperiod: int = 14):
+def MINUS_DI(data: xr.DataArray, timeperiod: int = 14) -> xr.DataArray:
     """
     Minus Directional Indicator (Momentum Indicators)
     Inputs:
@@ -1220,7 +1220,7 @@ def MINUS_DI(data: xr.DataArray, timeperiod: int = 14):
     return multiple_series_call(talib.MINUS_DI, data, ds.TIME, ds.FIELD, [f.HIGH, f.LOW, f.CLOSE], [timeperiod])
 
 
-def MINUS_DM(data: xr.DataArray, timeperiod: int = 14):
+def MINUS_DM(data: xr.DataArray, timeperiod: int = 14) -> xr.DataArray:
     """
     Minus Directional Movement (Momentum Indicators)
     Inputs:
@@ -1233,7 +1233,7 @@ def MINUS_DM(data: xr.DataArray, timeperiod: int = 14):
     return multiple_series_call(talib.MINUS_DM, data, ds.TIME, ds.FIELD, [f.HIGH, f.LOW], [timeperiod])
 
 
-def MOM(data: xr.DataArray, timeperiod: int = 10):
+def MOM(data: xr.DataArray, timeperiod: int = 10) -> xr.DataArray:
     """
     Momentum (Momentum Indicators)
     Inputs:
@@ -1246,7 +1246,7 @@ def MOM(data: xr.DataArray, timeperiod: int = 10):
     return single_series_call(talib.MOM, data, ds.TIME, [timeperiod])
 
 
-def NATR(data: xr.DataArray, timeperiod: int = 14):
+def NATR(data: xr.DataArray, timeperiod: int = 14) -> xr.DataArray:
     """
     Normalized Average True Range (Volatility Indicators)
     Inputs:
@@ -1259,7 +1259,7 @@ def NATR(data: xr.DataArray, timeperiod: int = 14):
     return multiple_series_call(talib.NATR, data, ds.TIME, ds.FIELD, [f.HIGH, f.LOW, f.CLOSE], [timeperiod])
 
 
-def OBV(data: xr.DataArray, price_field: str = f.CLOSE):
+def OBV(data: xr.DataArray, price_field: str = f.CLOSE) -> xr.DataArray:
     """
     Normalized Average True Range (Volatility Indicators)
     Inputs:
@@ -1271,7 +1271,7 @@ def OBV(data: xr.DataArray, price_field: str = f.CLOSE):
     return multiple_series_call(talib.OBV, data, ds.TIME, ds.FIELD, [price_field, f.VOL])
 
 
-def PLUS_DI(data: xr.DataArray, timeperiod: int = 14):
+def PLUS_DI(data: xr.DataArray, timeperiod: int = 14) -> xr.DataArray:
     """
     Plus Directional Indicator (Momentum Indicators)
     Inputs:
@@ -1284,7 +1284,7 @@ def PLUS_DI(data: xr.DataArray, timeperiod: int = 14):
     return multiple_series_call(talib.PLUS_DI, data, ds.TIME, ds.FIELD, [f.HIGH, f.LOW, f.CLOSE], [timeperiod])
 
 
-def PLUS_DM(data: xr.DataArray, timeperiod: int = 14):
+def PLUS_DM(data: xr.DataArray, timeperiod: int = 14) -> xr.DataArray:
     """
     Plus Directional Movement (Momentum Indicators)
     Inputs:
